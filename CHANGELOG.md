@@ -1,7 +1,44 @@
 # Changelog
 
 All notable changes to Pocket Assist are listed here. The project follows
-[Semantic Versioning](https://semver.org/); anything before 1.0.0 may still change shape.
+[Semantic Versioning](https://semver.org/); versions before 1.0.0 were development milestones.
+
+## [1.0.0] - 2026-12-17
+
+The first version I consider complete enough to rely on. No new screens: this release is the
+result of using the app for a simulated month and fixing what got in the way.
+
+### Changed
+- **Late salary**: when the salary is due today or overdue, Home no longer shows a per-day figure.
+  It shows what is safe to spend, when the salary was expected, and roughly how many days the
+  money covers at your usual spending.
+- **Can I afford it?** shows its working in four lines that add up, and "Tight" now says plainly
+  how much you would run short by.
+- **Payday sheet** starts with what you had before the salary, so its lines add up to the result.
+- **Quick entry**: the account is a one-tap picker above the keypad; an unsaved expense or income
+  survives a reload or the Back button and is offered again; Back closes the sheet.
+- **Skip this time** sits next to Paid and Received. A salary cannot be skipped.
+- **Catch-up** shows, before you finish, how much of each difference will be recorded as
+  Untracked.
+- **Insights** uses the last 30 days while the first period is under a week old, and hides charts
+  that have a single point.
+- Certificate fields on a credit account are tucked into an optional section.
+- Plainer words: "Minimum monthly saving", "Credit owed", "Monthly equivalent", "Record money
+  invested", "Reserved for renewals".
+
+### Fixed
+- The weekly recap no longer shows "EGP 0.00 last week" when last week's spending fell on other
+  weekdays, and does not compare against a week before you started.
+- Amounts above the limit are stopped while typing, with a clear message, for every currency.
+- A date in the future gets one clear message.
+- Long names no longer run over amounts.
+- The add button no longer covers the last row of a list on a phone.
+
+### Upgrading
+- From 0.5.0 or later: `pnpm db:migrate`, nothing else.
+- From 0.4.x: if the migration stops with `periods_user_start_date_uidx ... is duplicated`, your
+  data has two salary periods that start on the same day, which 0.4.x allowed by mistake. Delete
+  the salary entry you recorded twice in 0.4.x before upgrading, or open an issue and I will help.
 
 ## [0.6.0] - 2026-12-17
 
@@ -123,6 +160,7 @@ First public release. It bundles the first four development milestones.
 - Catch-up by entering current balances.
 - Three-step onboarding and the home screen.
 
+[1.0.0]: https://github.com/AbdallaM-Ibrahim/pocket-assist/releases/tag/v1.0.0
 [0.6.0]: https://github.com/AbdallaM-Ibrahim/pocket-assist/releases/tag/v0.6.0
 [0.5.0]: https://github.com/AbdallaM-Ibrahim/pocket-assist/releases/tag/v0.5.0
 [0.4.1]: https://github.com/AbdallaM-Ibrahim/pocket-assist/releases/tag/v0.4.1
