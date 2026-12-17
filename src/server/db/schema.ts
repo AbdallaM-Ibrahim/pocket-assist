@@ -126,6 +126,9 @@ export const userSettings = pgTable("user_settings", {
   notifyWeeklyRecapTime: text("notify_weekly_recap_time")
     .notNull()
     .default("18:00"),
+  lastTestNotificationAt: timestamp("last_test_notification_at", {
+    withTimezone: true,
+  }),
   createdAt: timestamp("created_at").defaultNow().notNull(),
   updatedAt: timestamp("updated_at")
     .defaultNow()
@@ -510,10 +513,10 @@ export const notificationSentLog = pgTable(
     }).notNull(),
     dedupeKey: text("dedupe_key").notNull(),
     status: text("status", {
-      enum: ["sent", "skipped_late"],
+      enum: ["claimed", "sent", "failed", "skipped_late"],
     })
       .notNull()
-      .default("sent"),
+      .default("claimed"),
     createdAt: timestamp("created_at", { withTimezone: true })
       .defaultNow()
       .notNull(),

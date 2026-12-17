@@ -10,9 +10,18 @@ export async function POST(request: Request) {
 
   const result = await sendTestNotification(authResult.user.id);
   if (!result.ok) {
+    const headers: Record<string, string> = {};
+    if (result.retryAfterSeconds !== undefined) {
+      headers["Retry-After"] = String(result.retryAfterSeconds);
+    }
     return NextResponse.json(
-      { error: result.error },
-      { status: result.status },
+      {
+        error: result.error,
+        ...(result.retryAfterSeconds !== undefined
+          ? { retryAfterSeconds: result.retryAfterSeconds }
+          : {}),
+      },
+      { status: result.status, headers },
     );
   }
 
@@ -20,5 +29,6 @@ export async function POST(request: Request) {
     sent: result.sent,
     failed: result.failed,
     removed: result.removed,
+    removedDeviceIds: result.removedDeviceIds,
   });
 }

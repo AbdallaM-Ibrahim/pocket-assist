@@ -178,8 +178,9 @@ Web push: evening "spent today?" with one-tap "nothing today"; bills, card state
 a few days before due; certificate end dates (14 days and 1 day before); Friday weekly recap.
 - **Lock-screen privacy:** notification text never includes amounts, balances, or account numbers
   (bill and account names are allowed).
-- **At-most-once delivery:** a sent-log table unique on `(user_id, kind, dedupe_key)` is inserted
-  before sending, so restarts or retries never send duplicates.
+- **At-most-once delivery:** a sent-log table unique on `(user_id, kind, dedupe_key)` is claimed
+  before sending and updated to `sent` or `failed` afterward, so restarts never send duplicates;
+  each reminder is attempted once and a failed attempt is not repeated.
 - **12-hour lateness rule:** notifications whose scheduled moment was missed by more than 12 hours
   (e.g. server downtime) are recorded as skipped rather than sent late; daily check-ins are never
   sent after local midnight.

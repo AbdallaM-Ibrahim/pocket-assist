@@ -25,6 +25,7 @@ import type {
   ApiPlanSummary,
 } from "@/lib/api-types";
 import { DATA_CHANGED_EVENT, notifyDataChanged } from "@/lib/events";
+import { closeOutstandingNotifications } from "@/lib/push-client";
 import {
   broadcastSessionEvent,
   clearOfflineEntriesForUser,
@@ -167,6 +168,7 @@ export function OfflineProvider({
   }, []);
 
   const reloadShellForMismatch = useCallback(() => {
+    void closeOutstandingNotifications();
     if (typeof window !== "undefined") {
       window.location.reload();
     }

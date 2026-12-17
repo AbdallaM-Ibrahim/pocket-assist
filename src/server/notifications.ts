@@ -1,7 +1,9 @@
-import { and, asc, desc, eq, sql } from "drizzle-orm";
-import { sendNotification } from "web-push";
+import crypto from "node:crypto";
+import { and, asc, desc, eq, inArray, isNull, lte, ne, or, sql } from "drizzle-orm";
+import { getVapidHeaders, sendNotification } from "web-push";
 import { getTodayInTimeZone } from "@/domain/dates";
 import {
+  canonicalizePushEndpoint,
   isValidCheckInDate,
   MAX_PUSH_CONSECUTIVE_FAILURES,
   MAX_PUSH_SUBSCRIPTIONS_PER_USER,
@@ -11,6 +13,7 @@ import {
 } from "@/domain/notifications";
 import enMessages from "../../messages/en.json";
 import { db } from "./db";
+import { getPgErrorCode } from "./db/errors";
 import {
   dailyCheckIn,
   pushSubscription,
@@ -48,6 +51,7 @@ export interface NotificationStateResponse {
 }
 
 export interface PushNotificationPayload {
+  userId: string;
   title: string;
   body: string;
   tag: string;
@@ -57,18 +61,99 @@ export interface PushNotificationPayload {
   actions?: Array<{ action: string; title: string }>;
 }
 
+const TEST_NOTIFICATION_COOLDOWN_SECONDS = 30;
+
+let cachedVapidEnvKey: string | null = null;
+let cachedVapidResult: VapidConfig | null = null;
+
+function validateVapidKeyPair(
+  subject: string,
+  publicKey: string,
+  privateKey: string,
+): boolean {
+  let subjectUrl: URL;
+  try {
+    subjectUrl = new URL(subject);
+  } catch {
+    return false;
+  }
+  if (subjectUrl.protocol !== "mailto:" && subjectUrl.protocol !== "https:") {
+    return false;
+  }
+  if (subjectUrl.protocol === "mailto:" && !subjectUrl.pathname.trim()) {
+    return false;
+  }
+  if (subjectUrl.protocol === "https:" && !subjectUrl.hostname) {
+    return false;
+  }
+
+  // Exercise web-push's own subject/key validation and JWT signing self-check.
+  getVapidHeaders(
+    "https://fcm.googleapis.com",
+    subject,
+    publicKey,
+    privateKey,
+    "aes128gcm",
+  );
+
+  // Verify that the public key matches the private key on prime256v1 (P-256).
+  const privateBuf = Buffer.from(privateKey, "base64url");
+  const publicBuf = Buffer.from(publicKey, "base64url");
+  if (privateBuf.length !== 32 || publicBuf.length !== 65) {
+    return false;
+  }
+  const ecdh = crypto.createECDH("prime256v1");
+  ecdh.setPrivateKey(privateBuf);
+  const derivedPub = ecdh.getPublicKey();
+  if (derivedPub.length !== publicBuf.length) {
+    return false;
+  }
+  return crypto.timingSafeEqual(derivedPub, publicBuf);
+}
+
 export function getVapidConfig(): VapidConfig | null {
   const publicKey = process.env.VAPID_PUBLIC_KEY?.trim() ?? "";
   const privateKey = process.env.VAPID_PRIVATE_KEY?.trim() ?? "";
   const subject = process.env.VAPID_SUBJECT?.trim() ?? "";
+  const envKey = `${publicKey}\0${privateKey}\0${subject}`;
+
+  if (cachedVapidEnvKey === envKey) {
+    return cachedVapidResult;
+  }
+
+  cachedVapidEnvKey = envKey;
+
+  if (!publicKey && !privateKey && !subject) {
+    cachedVapidResult = null;
+    return null;
+  }
 
   if (!publicKey || !privateKey || !subject) {
+    console.warn(
+      "[notifications] Incomplete VAPID configuration; push notifications are disabled.",
+    );
+    cachedVapidResult = null;
     return null;
   }
-  if (!subject.startsWith("mailto:") && !subject.startsWith("https:")) {
+
+  try {
+    if (!validateVapidKeyPair(subject, publicKey, privateKey)) {
+      console.warn(
+        "[notifications] Invalid VAPID configuration; push notifications are disabled.",
+      );
+      cachedVapidResult = null;
+      return null;
+    }
+  } catch {
+    console.warn(
+      "[notifications] Invalid VAPID configuration; push notifications are disabled.",
+    );
+    cachedVapidResult = null;
     return null;
   }
-  return { publicKey, privateKey, subject };
+
+  cachedVapidResult = { publicKey, privateKey, subject };
+  return cachedVapidResult;
 }
 
 export function isPushConfigured(): boolean {
@@ -179,6 +264,13 @@ export interface UpsertPushSubscriptionInput {
   userAgentLabel?: string;
 }
 
+const ENDPOINT_CONFLICT_RESPONSE = {
+  ok: false as const,
+  status: 409,
+  code: "ENDPOINT_CONFLICT",
+  error: "This push subscription cannot be registered",
+};
+
 export async function upsertPushSubscription(
   userId: string,
   input: UpsertPushSubscriptionInput,
@@ -186,105 +278,118 @@ export async function upsertPushSubscription(
   | { ok: true; created: boolean; device: PublicPushDevice }
   | { ok: false; status: number; code: string; error: string }
 > {
+  const canonicalEndpoint = canonicalizePushEndpoint(input.endpoint);
+  if (!canonicalEndpoint) {
+    return {
+      ok: false,
+      status: 400,
+      code: "INVALID_ENDPOINT",
+      error: "Push endpoint host is not supported",
+    };
+  }
   const label = input.userAgentLabel?.trim() || "Browser";
 
-  return db.transaction(async (tx) => {
-    // Lock user_settings to serialize concurrent subscription count checks.
-    await lockUserSettingsTx(tx, userId);
+  try {
+    return await db.transaction(async (tx) => {
+      // Lock user_settings to serialize concurrent subscription cap enforcement.
+      await lockUserSettingsTx(tx, userId);
 
-    const [existingByEndpoint] = await tx
-      .select()
-      .from(pushSubscription)
-      .where(eq(pushSubscription.endpoint, input.endpoint))
-      .for("update");
-
-    if (existingByEndpoint && existingByEndpoint.userId === userId) {
-      const [updated] = await tx
-        .update(pushSubscription)
-        .set({
-          p256dh: input.p256dh,
-          auth: input.auth,
-          userAgentLabel: label,
-          failureCount: 0,
-        })
-        .where(eq(pushSubscription.id, existingByEndpoint.id))
-        .returning();
-
-      return {
-        ok: true as const,
-        created: false,
-        device: toPublicDevice(updated),
-      };
-    }
-
-    const [countRow] = await tx
-      .select({ count: sql<number>`count(*)::int` })
-      .from(pushSubscription)
-      .where(eq(pushSubscription.userId, userId));
-
-    const currentCount = countRow?.count ?? 0;
-    if (currentCount >= MAX_PUSH_SUBSCRIPTIONS_PER_USER) {
-      return {
-        ok: false as const,
-        status: 409,
-        code: "SUBSCRIPTION_LIMIT_REACHED",
-        error: `At most ${MAX_PUSH_SUBSCRIPTIONS_PER_USER} push subscriptions are allowed per user`,
-      };
-    }
-
-    if (existingByEndpoint) {
-      // Endpoint existed for another user: move it to the current user.
-      const [moved] = await tx
-        .update(pushSubscription)
-        .set({
+      // Atomic insert-or-update scoped to this user:
+      // - New endpoint -> inserts row (inserted = true)
+      // - Same user's existing endpoint -> updates keys & resets failures (inserted = false)
+      // - Another user's endpoint -> WHERE user_id = userId is false -> 0 rows returned, no error
+      const [upserted] = await tx
+        .insert(pushSubscription)
+        .values({
           userId,
+          endpoint: canonicalEndpoint,
           p256dh: input.p256dh,
           auth: input.auth,
           userAgentLabel: label,
-          failureCount: 0,
-          lastSuccessAt: null,
-          createdAt: new Date(),
         })
-        .where(eq(pushSubscription.id, existingByEndpoint.id))
-        .returning();
+        .onConflictDoUpdate({
+          target: pushSubscription.endpoint,
+          set: {
+            p256dh: input.p256dh,
+            auth: input.auth,
+            userAgentLabel: label,
+            failureCount: 0,
+          },
+          setWhere: eq(pushSubscription.userId, userId),
+        })
+        .returning({
+          id: pushSubscription.id,
+          userId: pushSubscription.userId,
+          endpoint: pushSubscription.endpoint,
+          p256dh: pushSubscription.p256dh,
+          auth: pushSubscription.auth,
+          userAgentLabel: pushSubscription.userAgentLabel,
+          createdAt: pushSubscription.createdAt,
+          lastSuccessAt: pushSubscription.lastSuccessAt,
+          failureCount: pushSubscription.failureCount,
+          inserted: sql<boolean>`(xmax = 0)`,
+        });
+
+      if (!upserted) {
+        return ENDPOINT_CONFLICT_RESPONSE;
+      }
+
+      if (upserted.inserted) {
+        // Enforce 10-device cap by evicting the oldest last-success device(s),
+        // never the newly registered current one.
+        const allUserSubs = await tx
+          .select({ id: pushSubscription.id })
+          .from(pushSubscription)
+          .where(
+            and(
+              eq(pushSubscription.userId, userId),
+              ne(pushSubscription.id, upserted.id),
+            ),
+          )
+          .orderBy(
+            sql`${pushSubscription.lastSuccessAt} ASC NULLS FIRST`,
+            asc(pushSubscription.createdAt),
+            asc(pushSubscription.id),
+          );
+
+        const maxOthers = MAX_PUSH_SUBSCRIPTIONS_PER_USER - 1;
+        if (allUserSubs.length > maxOthers) {
+          const idsToEvict = allUserSubs
+            .slice(0, allUserSubs.length - maxOthers)
+            .map((r) => r.id);
+          await tx
+            .delete(pushSubscription)
+            .where(
+              and(
+                eq(pushSubscription.userId, userId),
+                inArray(pushSubscription.id, idsToEvict),
+              ),
+            );
+        }
+      }
 
       return {
         ok: true as const,
-        created: true,
-        device: toPublicDevice(moved),
+        created: upserted.inserted,
+        device: toPublicDevice(upserted),
       };
+    });
+  } catch (err: unknown) {
+    if (getPgErrorCode(err) === "23505") {
+      return ENDPOINT_CONFLICT_RESPONSE;
     }
-
-    const [inserted] = await tx
-      .insert(pushSubscription)
-      .values({
-        userId,
-        endpoint: input.endpoint,
-        p256dh: input.p256dh,
-        auth: input.auth,
-        userAgentLabel: label,
-      })
-      .returning();
-
-    return {
-      ok: true as const,
-      created: true,
-      device: toPublicDevice(inserted),
-    };
-  });
+    throw new Error("Failed to save push subscription");
+  }
 }
 
-export async function deletePushSubscriptionByEndpoint(
+export async function deletePushSubscriptionById(
   userId: string,
-  endpoint: string,
+  id: string,
 ): Promise<{ deleted: boolean }> {
   const deleted = await db
     .delete(pushSubscription)
     .where(
-      and(
-        eq(pushSubscription.userId, userId),
-        eq(pushSubscription.endpoint, endpoint),
-      ),
+      and(eq(pushSubscription.userId, userId), eq(pushSubscription.id, id)),
     )
     .returning({ id: pushSubscription.id });
 
@@ -344,6 +449,7 @@ function fillTemplate(
  */
 export function buildPushPayload(
   notification: DueNotification,
+  userId: string,
 ): PushNotificationPayload {
   const m = enMessages.notifications;
   const tag = `${notification.kind}:${notification.dedupeKey}`;
@@ -351,6 +457,7 @@ export function buildPushPayload(
   switch (notification.kind) {
     case "check_in":
       return {
+        userId,
         title: m.pushCheckInTitle,
         body: m.pushCheckInBody,
         tag,
@@ -367,6 +474,7 @@ export function buildPushPayload(
       const { itemName, daysUntilDue, stage } = notification.params;
       if (stage === "due_day") {
         return {
+          userId,
           title: m.pushBillDueTitle,
           body: fillTemplate(m.pushBillDueBody, { name: itemName }),
           tag,
@@ -377,6 +485,7 @@ export function buildPushPayload(
       const bodyTemplate =
         daysUntilDue === 1 ? m.pushBillAdvanceBodyOne : m.pushBillAdvanceBody;
       return {
+        userId,
         title: m.pushBillAdvanceTitle,
         body: fillTemplate(bodyTemplate, {
           name: itemName,
@@ -392,6 +501,7 @@ export function buildPushPayload(
       const { itemName, daysUntilDue, stage } = notification.params;
       if (stage === "due_day") {
         return {
+          userId,
           title: m.pushSubscriptionDueTitle,
           body: fillTemplate(m.pushSubscriptionDueBody, { name: itemName }),
           tag,
@@ -404,6 +514,7 @@ export function buildPushPayload(
           ? m.pushSubscriptionAdvanceBodyOne
           : m.pushSubscriptionAdvanceBody;
       return {
+        userId,
         title: m.pushSubscriptionAdvanceTitle,
         body: fillTemplate(bodyTemplate, {
           name: itemName,
@@ -419,6 +530,7 @@ export function buildPushPayload(
       const { itemName, daysUntilDue, stage } = notification.params;
       if (stage === "due_day") {
         return {
+          userId,
           title: m.pushIncomeDueTitle,
           body: fillTemplate(m.pushIncomeDueBody, { name: itemName }),
           tag,
@@ -431,6 +543,7 @@ export function buildPushPayload(
           ? m.pushIncomeAdvanceBodyOne
           : m.pushIncomeAdvanceBody;
       return {
+        userId,
         title: m.pushIncomeAdvanceTitle,
         body: fillTemplate(bodyTemplate, {
           name: itemName,
@@ -446,6 +559,7 @@ export function buildPushPayload(
       const { accountName, daysUntilDue, stage } = notification.params;
       if (stage === "due_day") {
         return {
+          userId,
           title: m.pushCardDueTitle,
           body: fillTemplate(m.pushCardDueBody, { name: accountName }),
           tag,
@@ -456,6 +570,7 @@ export function buildPushPayload(
       const bodyTemplate =
         daysUntilDue === 1 ? m.pushCardAdvanceBodyOne : m.pushCardAdvanceBody;
       return {
+        userId,
         title: m.pushCardAdvanceTitle,
         body: fillTemplate(bodyTemplate, {
           name: accountName,
@@ -472,6 +587,7 @@ export function buildPushPayload(
       const bodyTemplate =
         daysUntilDue === 1 ? m.pushCertificateBody1 : m.pushCertificateBody14;
       return {
+        userId,
         title: m.pushCertificateTitle,
         body: fillTemplate(bodyTemplate, { name: accountName }),
         tag,
@@ -482,6 +598,7 @@ export function buildPushPayload(
 
     case "weekly_recap":
       return {
+        userId,
         title: m.pushWeeklyRecapTitle,
         body: m.pushWeeklyRecapBody,
         tag,
@@ -562,29 +679,57 @@ export async function sendPushToSubscription(
         : null;
 
     if (statusCode === 404 || statusCode === 410) {
-      await db
+      const deleted = await db
         .delete(pushSubscription)
-        .where(eq(pushSubscription.id, sub.id));
-      console.warn(
-        `[notifications] Removed expired push subscription ${sub.id} (HTTP ${statusCode})`,
-      );
-      return "removed";
+        .where(
+          and(
+            eq(pushSubscription.id, sub.id),
+            eq(pushSubscription.p256dh, sub.p256dh),
+            eq(pushSubscription.auth, sub.auth),
+          ),
+        )
+        .returning({ id: pushSubscription.id });
+      if (deleted.length > 0) {
+        console.warn(
+          `[notifications] Removed expired push subscription ${sub.id} (HTTP ${statusCode})`,
+        );
+        return "removed";
+      }
+      return "failed";
     }
 
-    const [updated] = await db
-      .update(pushSubscription)
-      .set({
-        failureCount: sql`${pushSubscription.failureCount} + 1`,
-      })
-      .where(eq(pushSubscription.id, sub.id))
-      .returning({ failureCount: pushSubscription.failureCount });
+    // Single conditional statement: delete if this failure reaches the threshold,
+    // otherwise increment failure_count, only while the subscription keys match.
+    const failureResult = await db.execute(sql`
+      WITH deleted AS (
+        DELETE FROM push_subscriptions
+        WHERE id = ${sub.id}
+          AND p256dh = ${sub.p256dh}
+          AND auth = ${sub.auth}
+          AND failure_count + 1 >= ${MAX_PUSH_CONSECUTIVE_FAILURES}
+        RETURNING id
+      ),
+      updated AS (
+        UPDATE push_subscriptions
+        SET failure_count = failure_count + 1
+        WHERE id = ${sub.id}
+          AND p256dh = ${sub.p256dh}
+          AND auth = ${sub.auth}
+          AND failure_count + 1 < ${MAX_PUSH_CONSECUTIVE_FAILURES}
+          AND NOT EXISTS (SELECT 1 FROM deleted)
+        RETURNING failure_count
+      )
+      SELECT
+        (SELECT count(*)::int FROM deleted) AS deleted_count,
+        (SELECT failure_count FROM updated LIMIT 1) AS failure_count
+    `);
+    const row = failureResult.rows[0] as
+      | { deleted_count?: number; failure_count?: number | null }
+      | undefined;
 
-    if (updated && updated.failureCount >= MAX_PUSH_CONSECUTIVE_FAILURES) {
-      await db
-        .delete(pushSubscription)
-        .where(eq(pushSubscription.id, sub.id));
+    if (row && Number(row.deleted_count) > 0) {
       console.warn(
-        `[notifications] Dropped push subscription ${sub.id} after ${updated.failureCount} consecutive failures`,
+        `[notifications] Dropped push subscription ${sub.id} after ${MAX_PUSH_CONSECUTIVE_FAILURES} consecutive failures`,
       );
       return "removed";
     }
@@ -597,8 +742,14 @@ export async function sendPushToSubscription(
 }
 
 export async function sendTestNotification(userId: string): Promise<
-  | { ok: true; sent: number; failed: number; removed: number }
-  | { ok: false; status: number; error: string }
+  | {
+      ok: true;
+      sent: number;
+      failed: number;
+      removed: number;
+      removedDeviceIds: string[];
+    }
+  | { ok: false; status: number; error: string; retryAfterSeconds?: number }
 > {
   const vapid = getVapidConfig();
   if (!vapid) {
@@ -618,7 +769,48 @@ export async function sendTestNotification(userId: string): Promise<
     };
   }
 
+  await getOrCreateUserSettings(userId);
+  const now = new Date();
+  const cutoff = new Date(
+    now.getTime() - TEST_NOTIFICATION_COOLDOWN_SECONDS * 1000,
+  );
+  const [claimed] = await db
+    .update(userSettings)
+    .set({ lastTestNotificationAt: now })
+    .where(
+      and(
+        eq(userSettings.userId, userId),
+        or(
+          isNull(userSettings.lastTestNotificationAt),
+          lte(userSettings.lastTestNotificationAt, cutoff),
+        ),
+      ),
+    )
+    .returning({ lastTestNotificationAt: userSettings.lastTestNotificationAt });
+
+  if (!claimed) {
+    const [current] = await db
+      .select({ lastTestNotificationAt: userSettings.lastTestNotificationAt })
+      .from(userSettings)
+      .where(eq(userSettings.userId, userId))
+      .limit(1);
+    const elapsedMs = current?.lastTestNotificationAt
+      ? Date.now() - current.lastTestNotificationAt.getTime()
+      : 0;
+    const retryAfterSeconds = Math.max(
+      1,
+      Math.ceil((TEST_NOTIFICATION_COOLDOWN_SECONDS * 1000 - elapsedMs) / 1000),
+    );
+    return {
+      ok: false,
+      status: 429,
+      retryAfterSeconds,
+      error: `Please wait ${retryAfterSeconds} seconds before sending another test notification`,
+    };
+  }
+
   const payload: PushNotificationPayload = {
+    userId,
     title: enMessages.notifications.pushTestTitle,
     body: enMessages.notifications.pushTestBody,
     tag: `test:${Date.now()}`,
@@ -626,18 +818,24 @@ export async function sendTestNotification(userId: string): Promise<
     kind: "test",
   };
 
-  const outcomes = await runWithConcurrency(subs, 4, (sub) =>
-    sendPushToSubscription(sub, payload, vapid),
-  );
+  const outcomes = await runWithConcurrency(subs, 4, async (sub) => ({
+    id: sub.id,
+    outcome: await sendPushToSubscription(sub, payload, vapid),
+  }));
 
   let sent = 0;
   let failed = 0;
   let removed = 0;
-  for (const outcome of outcomes) {
-    if (outcome === "sent") sent += 1;
-    else if (outcome === "removed") removed += 1;
-    else failed += 1;
+  const removedDeviceIds: string[] = [];
+  for (const entry of outcomes) {
+    if (entry.outcome === "sent") sent += 1;
+    else if (entry.outcome === "removed") {
+      removed += 1;
+      removedDeviceIds.push(entry.id);
+    } else {
+      failed += 1;
+    }
   }
 
-  return { ok: true, sent, failed, removed };
+  return { ok: true, sent, failed, removed, removedDeviceIds };
 }

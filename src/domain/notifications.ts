@@ -5,6 +5,7 @@ import {
   isValidIsoDate,
   localTimeSchema,
   parseLocalTimeToMinutes,
+  resolveLocalDateTimeToInstant,
   type LocalDateTime,
 } from "./dates";
 import type { UpcomingItem } from "./recurring";
@@ -91,6 +92,7 @@ export interface DueCheckInNotification extends DueNotificationBase {
 export interface DueRecurringNotification extends DueNotificationBase {
   kind: "bill" | "subscription" | "income";
   params: {
+    recurringItemId: string;
     itemName: string;
     dueDate: string;
     daysUntilDue: number;
@@ -101,6 +103,7 @@ export interface DueRecurringNotification extends DueNotificationBase {
 export interface DueCardPaymentNotification extends DueNotificationBase {
   kind: "card_due";
   params: {
+    accountId: string;
     accountName: string;
     dueDate: string;
     daysUntilDue: number;
@@ -111,6 +114,7 @@ export interface DueCardPaymentNotification extends DueNotificationBase {
 export interface DueCertificateExpiryNotification extends DueNotificationBase {
   kind: "certificate_expiry";
   params: {
+    accountId: string;
     accountName: string;
     endDate: string;
     daysUntilDue: 14 | 1;
@@ -171,42 +175,77 @@ function matchesAllowedPushHost(hostname: string): boolean {
 }
 
 /**
- * Validates that a browser-supplied Web Push endpoint is an HTTPS URL with no
- * embedded credentials, no non-default port, and a host on the allowlist.
+ * Canonicalizes and validates a browser-supplied Web Push endpoint:
+ * - Parses with URL
+ * - Requires https: scheme
+ * - Rejects embedded credentials (including empty userinfo like https://@host/...)
+ * - Rejects non-default ports (default :443 is normalized away by URL)
+ * - Rejects fragments (including bare #)
+ * - Rejects trailing-dot hosts and any host outside the allowlist
+ * Returns the normalized URL href, or null if invalid.
  */
-export function isAllowedPushEndpoint(rawUrl: string): boolean {
+export function canonicalizePushEndpoint(rawUrl: string): string | null {
   if (
     typeof rawUrl !== "string" ||
     rawUrl.length === 0 ||
     rawUrl.length > MAX_PUSH_ENDPOINT_LENGTH
   ) {
-    return false;
+    return null;
   }
   if (/[\s\u0000-\u001f]/.test(rawUrl)) {
-    return false;
+    return null;
+  }
+  if (rawUrl.includes("#")) {
+    return null;
   }
 
   let parsed: URL;
   try {
     parsed = new URL(rawUrl);
   } catch {
-    return false;
+    return null;
   }
 
   if (parsed.protocol !== "https:") {
-    return false;
+    return null;
   }
   if (parsed.username !== "" || parsed.password !== "") {
-    return false;
+    return null;
+  }
+  // Also reject empty credentials syntax such as https://@host/path or https://:@host/path
+  const afterScheme = rawUrl.slice("https://".length);
+  const authorityEnd = afterScheme.search(/[/?#]/);
+  const authority =
+    authorityEnd === -1 ? afterScheme : afterScheme.slice(0, authorityEnd);
+  if (authority.includes("@")) {
+    return null;
   }
   if (parsed.port !== "") {
-    return false;
+    return null;
+  }
+  if (parsed.hash !== "") {
+    return null;
   }
   if (!parsed.pathname || parsed.pathname === "/") {
-    return false;
+    return null;
+  }
+  if (!matchesAllowedPushHost(parsed.hostname)) {
+    return null;
   }
 
-  return matchesAllowedPushHost(parsed.hostname);
+  const normalized = parsed.href;
+  if (normalized.length > MAX_PUSH_ENDPOINT_LENGTH) {
+    return null;
+  }
+  return normalized;
+}
+
+/**
+ * Validates that a browser-supplied Web Push endpoint is an HTTPS URL with no
+ * embedded credentials, no non-default port, no fragment, and a host on the allowlist.
+ */
+export function isAllowedPushEndpoint(rawUrl: string): boolean {
+  return canonicalizePushEndpoint(rawUrl) !== null;
 }
 
 const BASE64URL_PATTERN = /^[A-Za-z0-9_-]+={0,2}$/;
@@ -215,7 +254,17 @@ export const pushEndpointSchema = z
   .string()
   .min(1, "Push endpoint is required")
   .max(MAX_PUSH_ENDPOINT_LENGTH, "Push endpoint is too long")
-  .refine(isAllowedPushEndpoint, "Push endpoint host is not supported");
+  .transform((val, ctx) => {
+    const canonical = canonicalizePushEndpoint(val);
+    if (!canonical) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: "Push endpoint host is not supported",
+      });
+      return z.NEVER;
+    }
+    return canonical;
+  });
 
 export const createPushSubscriptionSchema = z
   .object({
@@ -272,6 +321,91 @@ export function isValidCheckInDate(dateIso: string, todayIso: string): boolean {
 }
 
 /**
+ * Live-date guard immediately before claiming a daily check-in notification:
+ * if the user's live local date has rolled over past the check-in's date,
+ * the check-in must be skipped rather than sent after local midnight.
+ */
+export function shouldSkipCheckInForLiveDate(
+  checkInDateIso: string,
+  liveLocalDateIso: string,
+): boolean {
+  return checkInDateIso !== liveLocalDateIso;
+}
+
+/**
+ * Validates and canonicalizes a post-sign-in return path.
+ * Only `/check-in?date=YYYY-MM-DD` (with a real Gregorian calendar date and no
+ * other query parameters or fragment) is accepted; everything else returns null.
+ */
+export function sanitizeReturnPath(raw: unknown): string | null {
+  if (typeof raw !== "string") {
+    return null;
+  }
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith("/check-in?") || trimmed.startsWith("//")) {
+    return null;
+  }
+  if (trimmed.includes("#") || /[\s\u0000-\u001f\\]/.test(trimmed)) {
+    return null;
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed, "https://example.invalid");
+  } catch {
+    return null;
+  }
+
+  if (
+    parsed.origin !== "https://example.invalid" ||
+    parsed.pathname !== "/check-in" ||
+    parsed.hash !== ""
+  ) {
+    return null;
+  }
+
+  const keys = Array.from(parsed.searchParams.keys());
+  if (keys.length !== 1 || keys[0] !== "date") {
+    return null;
+  }
+
+  const date = parsed.searchParams.get("date");
+  if (!date || !isValidIsoDate(date)) {
+    return null;
+  }
+
+  return `/check-in?date=${date}`;
+}
+
+/**
+ * Resolves a notification URL against `origin` and keeps it only if the
+ * resulting origin strictly equals `origin`; otherwise falls back to `"/"`.
+ */
+export function resolveSafeSameOriginUrl(
+  rawUrl: unknown,
+  origin: string,
+): string {
+  const baseOrigin = new URL(origin).origin;
+  const fallback = new URL("/", baseOrigin).href;
+  if (typeof rawUrl !== "string") {
+    return fallback;
+  }
+  const trimmed = rawUrl.trim();
+  if (!trimmed) {
+    return fallback;
+  }
+  try {
+    const resolved = new URL(trimmed, baseOrigin);
+    if (resolved.origin !== baseOrigin) {
+      return fallback;
+    }
+    return resolved.href;
+  } catch {
+    return fallback;
+  }
+}
+
+/**
  * Whether Home should offer the one-tap "Nothing today" prompt in the evening.
  */
 export function shouldShowEveningCheckInPrompt(params: {
@@ -323,6 +457,8 @@ export function selectDueNotifications(
     results.push(item);
   };
 
+  const nowMs = localDateTime.instant.getTime();
+
   // 1. Daily check-in (today only; never after local midnight).
   if (
     settings.notifyCheckIn &&
@@ -332,8 +468,13 @@ export function selectDueNotifications(
     const targetMinutes =
       parseLocalTimeToMinutes(settings.notifyCheckInTime) ??
       parseLocalTimeToMinutes(DEFAULT_CHECK_IN_TIME)!;
-    if (localDateTime.minutesOfDay >= targetMinutes) {
-      const minutesLate = localDateTime.minutesOfDay - targetMinutes;
+    const scheduledMs = resolveLocalDateTimeToInstant(
+      localDateTime.dateIso,
+      targetMinutes,
+      localDateTime.timeZone,
+    ).getTime();
+    if (nowMs >= scheduledMs) {
+      const minutesLate = Math.floor((nowMs - scheduledMs) / 60_000);
       pushUnique({
         kind: "check_in",
         dedupeKey: localDateTime.dateIso,
@@ -348,9 +489,15 @@ export function selectDueNotifications(
 
   // 2. Date-based reminders (bills, subscriptions, expected income, card payments, certificates)
   // become due at 09:00 local time.
-  if (localDateTime.minutesOfDay >= REMINDER_DUE_MINUTES_OF_DAY) {
-    const reminderMinutesLate =
-      localDateTime.minutesOfDay - REMINDER_DUE_MINUTES_OF_DAY;
+  const reminderScheduledMs = resolveLocalDateTimeToInstant(
+    localDateTime.dateIso,
+    REMINDER_DUE_MINUTES_OF_DAY,
+    localDateTime.timeZone,
+  ).getTime();
+  if (nowMs >= reminderScheduledMs) {
+    const reminderMinutesLate = Math.floor(
+      (nowMs - reminderScheduledMs) / 60_000,
+    );
     const reminderIsLate =
       reminderMinutesLate > MAX_NOTIFICATION_LATENESS_MINUTES;
     const daysBefore = Math.min(
@@ -375,6 +522,7 @@ export function selectDueNotifications(
             isLate: reminderIsLate,
             minutesLate: reminderMinutesLate,
             params: {
+              recurringItemId: item.recurringItemId,
               itemName: item.title,
               dueDate: item.date,
               daysUntilDue,
@@ -388,6 +536,7 @@ export function selectDueNotifications(
             isLate: reminderIsLate,
             minutesLate: reminderMinutesLate,
             params: {
+              recurringItemId: item.recurringItemId,
               itemName: item.title,
               dueDate: item.date,
               daysUntilDue: 0,
@@ -409,6 +558,7 @@ export function selectDueNotifications(
             isLate: reminderIsLate,
             minutesLate: reminderMinutesLate,
             params: {
+              accountId: item.accountId,
               accountName: item.title,
               dueDate: item.date,
               daysUntilDue,
@@ -422,6 +572,7 @@ export function selectDueNotifications(
             isLate: reminderIsLate,
             minutesLate: reminderMinutesLate,
             params: {
+              accountId: item.accountId,
               accountName: item.title,
               dueDate: item.date,
               daysUntilDue: 0,
@@ -442,6 +593,7 @@ export function selectDueNotifications(
               isLate: reminderIsLate,
               minutesLate: reminderMinutesLate,
               params: {
+                accountId: item.accountId,
                 accountName: item.title,
                 endDate: item.date,
                 daysUntilDue: certStage.daysBefore,
@@ -456,28 +608,26 @@ export function selectDueNotifications(
 
   // 3. Weekly recap: Friday at chosen time (and Saturday for lateness window check),
   // only if there was any activity that week.
-  if (settings.notifyWeeklyRecap && input.hasActivityThisWeek) {
+  if (
+    settings.notifyWeeklyRecap &&
+    input.hasActivityThisWeek &&
+    (localDateTime.isoWeekday === 5 || localDateTime.isoWeekday === 6)
+  ) {
     const recapTargetMinutes =
       parseLocalTimeToMinutes(settings.notifyWeeklyRecapTime) ??
       parseLocalTimeToMinutes(DEFAULT_WEEKLY_RECAP_TIME)!;
+    const fridayIso =
+      localDateTime.isoWeekday === 5
+        ? localDateTime.dateIso
+        : addCalendarDays(localDateTime.dateIso, -1);
+    const recapScheduledMs = resolveLocalDateTimeToInstant(
+      fridayIso,
+      recapTargetMinutes,
+      localDateTime.timeZone,
+    ).getTime();
 
-    if (
-      localDateTime.isoWeekday === 5 &&
-      localDateTime.minutesOfDay >= recapTargetMinutes
-    ) {
-      const minutesLate = localDateTime.minutesOfDay - recapTargetMinutes;
-      pushUnique({
-        kind: "weekly_recap",
-        dedupeKey: localDateTime.weekKey,
-        isLate: minutesLate > MAX_NOTIFICATION_LATENESS_MINUTES,
-        minutesLate,
-        params: {
-          weekKey: localDateTime.weekKey,
-        },
-      });
-    } else if (localDateTime.isoWeekday === 6) {
-      const minutesLate =
-        1440 - recapTargetMinutes + localDateTime.minutesOfDay;
+    if (nowMs >= recapScheduledMs) {
+      const minutesLate = Math.floor((nowMs - recapScheduledMs) / 60_000);
       pushUnique({
         kind: "weekly_recap",
         dedupeKey: localDateTime.weekKey,

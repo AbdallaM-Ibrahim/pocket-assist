@@ -19,11 +19,11 @@ import {
 } from "@/domain/notifications";
 import type { ApiNotificationState, ApiPushDevice } from "@/lib/api-types";
 import {
-  detectDeviceLabel,
+  findDeviceByEndpoint,
   getExistingPushSubscription,
   isIosDevice,
   isStandalonePwa,
-  urlBase64ToUint8Array,
+  registerPushSubscriptionWithConflictRetry,
 } from "@/lib/push-client";
 
 type BrowserSupportState =
@@ -32,20 +32,6 @@ type BrowserSupportState =
   | "ios_not_installed"
   | "denied"
   | "ready";
-
-function arrayBufferToBase64Url(buffer: ArrayBuffer | null): string {
-  if (!buffer) return "";
-  const bytes = new Uint8Array(buffer);
-  let binary = "";
-  for (let i = 0; i < bytes.byteLength; i += 1) {
-    binary += String.fromCharCode(bytes[i]);
-  }
-  return window
-    .btoa(binary)
-    .replace(/\+/g, "-")
-    .replace(/\//g, "_")
-    .replace(/=+$/g, "");
-}
 
 export function NotificationsSettings({
   initialState,
@@ -130,9 +116,8 @@ export function NotificationsSettings({
     };
   }, []);
 
-  const isThisDeviceSubscribed =
-    currentEndpoint !== null &&
-    devices.some((d) => d.endpoint === currentEndpoint);
+  const currentDevice = findDeviceByEndpoint(devices, currentEndpoint);
+  const isThisDeviceSubscribed = currentDevice !== null;
 
   async function handleEnableDevice() {
     if (!configured || !vapidPublicKey) return;
@@ -157,39 +142,17 @@ export function NotificationsSettings({
       });
       await navigator.serviceWorker.ready;
 
-      let sub = await registration.pushManager.getSubscription();
-      if (!sub) {
-        sub = await registration.pushManager.subscribe({
-          userVisibleOnly: true,
-          applicationServerKey: urlBase64ToUint8Array(vapidPublicKey),
-        });
-      }
+      const regResult = await registerPushSubscriptionWithConflictRetry(
+        registration,
+        vapidPublicKey,
+      );
 
-      const json = sub.toJSON();
-      const p256dh =
-        json.keys?.p256dh || arrayBufferToBase64Url(sub.getKey("p256dh"));
-      const auth =
-        json.keys?.auth || arrayBufferToBase64Url(sub.getKey("auth"));
-
-      const res = await fetch("/api/v1/notifications/subscriptions", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          endpoint: sub.endpoint,
-          keys: { p256dh, auth },
-          userAgentLabel: detectDeviceLabel(),
-        }),
-      });
-
-      if (!res.ok) {
-        const body = (await res.json().catch(() => null)) as {
-          error?: string;
-        } | null;
-        setDeviceError(body?.error || t("subscribeError"));
+      if (!regResult.ok) {
+        setDeviceError(regResult.error || t("subscribeError"));
         return;
       }
 
-      setCurrentEndpoint(sub.endpoint);
+      setCurrentEndpoint(regResult.subscription.endpoint);
       setDeviceNotice(t("deviceEnabledStatus"));
       await refreshState();
     } catch {
@@ -206,14 +169,17 @@ export function NotificationsSettings({
 
     try {
       const sub = await getExistingPushSubscription();
-      const endpoint = sub?.endpoint ?? currentEndpoint;
+      const matched = findDeviceByEndpoint(
+        devices,
+        sub?.endpoint ?? currentEndpoint,
+      );
 
-      if (endpoint) {
+      if (matched) {
         const res = await fetch(
-          `/api/v1/notifications/subscriptions?endpoint=${encodeURIComponent(endpoint)}`,
+          `/api/v1/notifications/subscriptions/${encodeURIComponent(matched.id)}`,
           { method: "DELETE" },
         );
-        if (!res.ok) {
+        if (!res.ok && res.status !== 404) {
           setDeviceError(t("unsubscribeError"));
           return;
         }
@@ -238,9 +204,29 @@ export function NotificationsSettings({
     setTestError(null);
     setTesting(true);
     try {
+      const thisDeviceId = currentDevice?.id ?? null;
       const res = await fetch("/api/v1/notifications/test", {
         method: "POST",
       });
+      if (res.status === 429) {
+        const headerVal = Number.parseInt(
+          res.headers.get("Retry-After") ?? "",
+          10,
+        );
+        const body = (await res.json().catch(() => null)) as {
+          retryAfterSeconds?: number;
+          error?: string;
+        } | null;
+        const seconds =
+          Number.isFinite(headerVal) && headerVal > 0
+            ? headerVal
+            : typeof body?.retryAfterSeconds === "number" &&
+                body.retryAfterSeconds > 0
+              ? body.retryAfterSeconds
+              : 30;
+        setTestError(t("testRateLimited", { seconds }));
+        return;
+      }
       if (!res.ok) {
         const body = (await res.json().catch(() => null)) as {
           error?: string;
@@ -248,7 +234,29 @@ export function NotificationsSettings({
         setTestError(body?.error || t("testFailed"));
         return;
       }
-      setTestNotice(t("testSent"));
+      const data = (await res.json()) as {
+        sent: number;
+        failed: number;
+        removed: number;
+        removedDeviceIds?: string[];
+      };
+      const thisDeviceRemoved =
+        thisDeviceId !== null &&
+        Array.isArray(data.removedDeviceIds) &&
+        data.removedDeviceIds.includes(thisDeviceId);
+
+      if (data.sent === 0) {
+        setTestError(
+          thisDeviceRemoved
+            ? t("testFailedThisDeviceRemoved")
+            : t("testFailedNoDevices"),
+        );
+      } else {
+        setTestNotice(t("testSent"));
+      }
+      if (thisDeviceRemoved) {
+        setCurrentEndpoint(null);
+      }
       await refreshState();
     } catch {
       setTestError(t("testFailed"));
@@ -705,7 +713,7 @@ export function NotificationsSettings({
               ) : (
                 <ul className="divide-y divide-border">
                   {devices.map((device) => {
-                    const isCurrent = device.endpoint === currentEndpoint;
+                    const isCurrent = currentDevice?.id === device.id;
                     return (
                       <li
                         key={device.id}

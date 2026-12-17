@@ -71,7 +71,7 @@ Pocket Assist supports optional Web Push notifications:
 - **How to enable:** open *More → Notifications* and tap **Enable notifications on this device**. Browser permission is requested only after you press that button.
 - **HTTPS requirement:** browsers require HTTPS (or `http://localhost` for local development) for service workers and Web Push.
 - **iPhone / iPad requirement:** on iOS and iPadOS, Web Push only works after adding Pocket Assist to your Home Screen (Safari → **Share** → **Add to Home Screen**) and opening the installed app.
-- **Scheduler switch:** an in-process scheduler checks for due notifications every 5 minutes under a PostgreSQL advisory lock. Set `NOTIFICATIONS_SCHEDULER=off` if you run multiple replicas or prefer an external trigger.
+- **Scheduler switch:** an in-process scheduler checks for due notifications every 5 minutes under a PostgreSQL advisory lock; each reminder is attempted once and a failed attempt is not repeated. Set `NOTIFICATIONS_SCHEDULER=off` if you run multiple replicas or prefer an external trigger.
 
 ## How do I…
 

@@ -1,8 +1,8 @@
 "use client";
 
 import Link from "next/link";
-import { useTranslations } from "next-intl";
-import { useCallback, useEffect, useState } from "react";
+import { useLocale, useTranslations } from "next-intl";
+import { useState } from "react";
 import { Button } from "@/components/ui/button";
 import {
   Card,
@@ -13,83 +13,109 @@ import {
 } from "@/components/ui/card";
 import { notifyDataChanged } from "@/lib/events";
 
-export function CheckInHandler({ dateIso }: { dateIso?: string }) {
-  const t = useTranslations("checkInPage");
-  const [status, setStatus] = useState<"loading" | "success" | "invalid" | "error">("loading");
-  const [recordedDate, setRecordedDate] = useState<string | null>(dateIso ?? null);
+function formatDateInWords(dateIso: string, locale: string): string {
+  const [year, month, day] = dateIso.split("-").map(Number);
+  const utcMidday = new Date(Date.UTC(year, month - 1, day, 12, 0, 0));
+  return new Intl.DateTimeFormat(locale, {
+    dateStyle: "full",
+    timeZone: "UTC",
+  }).format(utcMidday);
+}
 
-  const runCheckIn = useCallback(async (): Promise<{
-    status: "success" | "invalid" | "error";
-    occurredOn?: string;
-  }> => {
+export function CheckInHandler({ dateIso }: { dateIso: string | null }) {
+  const t = useTranslations("checkInPage");
+  const locale = useLocale();
+  const [status, setStatus] = useState<
+    "idle" | "submitting" | "success" | "invalid" | "error"
+  >(dateIso ? "idle" : "invalid");
+
+  const formattedDate = dateIso ? formatDateInWords(dateIso, locale) : null;
+
+  async function handleConfirmNoSpend() {
+    if (!dateIso) return;
+    setStatus("submitting");
     try {
       const res = await fetch("/api/v1/check-ins", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(dateIso ? { occurredOn: dateIso } : {}),
+        body: JSON.stringify({ occurredOn: dateIso }),
       });
       if (res.ok) {
-        const data = (await res.json()) as { occurredOn: string };
         notifyDataChanged();
-        return { status: "success", occurredOn: data.occurredOn };
+        setStatus("success");
+        return;
       }
       if (res.status === 400) {
-        return { status: "invalid" };
+        setStatus("invalid");
+        return;
       }
-      return { status: "error" };
+      setStatus("error");
     } catch {
-      return { status: "error" };
+      setStatus("error");
     }
-  }, [dateIso]);
+  }
 
-  const handleRetry = useCallback(async () => {
-    setStatus("loading");
-    const result = await runCheckIn();
-    if (result.occurredOn) setRecordedDate(result.occurredOn);
-    setStatus(result.status);
-  }, [runCheckIn]);
+  // S3: Invalid, missing, future or too-old date shows a plain message and no button.
+  if (!dateIso || status === "invalid") {
+    return (
+      <Card>
+        <CardHeader>
+          <CardTitle>{t("title")}</CardTitle>
+          <CardDescription>{t("invalidDate")}</CardDescription>
+        </CardHeader>
+      </Card>
+    );
+  }
 
-  useEffect(() => {
-    let cancelled = false;
-    void runCheckIn().then((result) => {
-      if (cancelled) return;
-      if (result.occurredOn) setRecordedDate(result.occurredOn);
-      setStatus(result.status);
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, [runCheckIn]);
+  if (status === "success") {
+    return (
+      <Card>
+        <CardHeader>
+          <CardTitle>{t("successTitle")}</CardTitle>
+          <CardDescription>
+            {t("successBody", { date: formattedDate ?? dateIso })}
+          </CardDescription>
+        </CardHeader>
+        <CardContent>
+          <Button asChild>
+            <Link href="/">{t("goHome")}</Link>
+          </Button>
+        </CardContent>
+      </Card>
+    );
+  }
 
   return (
     <Card>
       <CardHeader>
-        <CardTitle>
-          {status === "success" ? t("successTitle") : t("title")}
-        </CardTitle>
+        <CardTitle>{t("title")}</CardTitle>
         <CardDescription>
-          {status === "loading"
-            ? t("recording")
-            : status === "success" && recordedDate
-              ? t("successBody", { date: recordedDate })
-              : status === "invalid"
-                ? t("invalidDate")
-                : t("error")}
+          {t("confirmBody", { date: formattedDate ?? dateIso })}
         </CardDescription>
       </CardHeader>
-      <CardContent className="flex flex-wrap gap-3">
+      <CardContent className="space-y-4">
         {status === "error" ? (
+          <p role="alert" className="text-sm text-destructive">
+            {t("error")}
+          </p>
+        ) : null}
+        <div className="flex flex-wrap gap-3">
           <Button
             type="button"
-            variant="outline"
-            onClick={() => void handleRetry()}
+            disabled={status === "submitting"}
+            onClick={() => void handleConfirmNoSpend()}
           >
-            {t("retry")}
+            {status === "submitting"
+              ? t("submitting")
+              : t("nothingSpentButton")}
           </Button>
-        ) : null}
-        <Button asChild>
-          <Link href="/">{t("goHome")}</Link>
-        </Button>
+          <Button asChild variant="outline">
+            <Link href="/?quickEntry=1">{t("addSpendingButton")}</Link>
+          </Button>
+          <Button asChild variant="ghost">
+            <Link href="/">{t("cancelButton")}</Link>
+          </Button>
+        </div>
       </CardContent>
     </Card>
   );
