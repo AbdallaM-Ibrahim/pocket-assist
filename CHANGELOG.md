@@ -99,5 +99,6 @@ First public release. It bundles the first four development milestones.
 - Catch-up by entering current balances.
 - Three-step onboarding and the home screen.
 
+[0.5.0]: https://github.com/AbdallaM-Ibrahim/pocket-assist/releases/tag/v0.5.0
 [0.4.1]: https://github.com/AbdallaM-Ibrahim/pocket-assist/releases/tag/v0.4.1
 [0.4.0]: https://github.com/AbdallaM-Ibrahim/pocket-assist/releases/tag/v0.4.0
