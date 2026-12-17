@@ -1,11 +1,9 @@
-export interface QuickEntryDraft {
-  type: "expense" | "income" | "transfer";
-  amountInput: string;
-  accountId: string;
-  selectedCategoryId: string;
-  dateStr: string;
-  note: string;
-}
+import {
+  parseStoredDraft,
+  type QuickEntryDraft,
+} from "@/domain/quick-entry-draft";
+
+export type { QuickEntryDraft };
 
 const DRAFT_PREFIX = "pa_quick_entry_draft_v1_";
 
@@ -18,25 +16,8 @@ export function loadQuickEntryDraft(userId: string): QuickEntryDraft | null {
   try {
     const raw = window.sessionStorage.getItem(getDraftKey(userId));
     if (!raw) return null;
-    const parsed = JSON.parse(raw) as Partial<QuickEntryDraft> | null;
-    if (!parsed || typeof parsed !== "object") return null;
-    const type =
-      parsed.type === "expense" ||
-      parsed.type === "income" ||
-      parsed.type === "transfer"
-        ? parsed.type
-        : "expense";
-    return {
-      type,
-      amountInput: typeof parsed.amountInput === "string" ? parsed.amountInput : "",
-      accountId: typeof parsed.accountId === "string" ? parsed.accountId : "",
-      selectedCategoryId:
-        typeof parsed.selectedCategoryId === "string"
-          ? parsed.selectedCategoryId
-          : "",
-      dateStr: typeof parsed.dateStr === "string" ? parsed.dateStr : "",
-      note: typeof parsed.note === "string" ? parsed.note : "",
-    };
+    const parsed: unknown = JSON.parse(raw);
+    return parseStoredDraft(parsed, () => crypto.randomUUID());
   } catch {
     return null;
   }
@@ -47,6 +28,7 @@ export function saveQuickEntryDraft(
   draft: QuickEntryDraft,
 ): void {
   if (typeof window === "undefined" || !userId) return;
+  if (draft.type !== "expense" && draft.type !== "income") return;
   try {
     window.sessionStorage.setItem(getDraftKey(userId), JSON.stringify(draft));
   } catch {

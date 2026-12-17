@@ -14,6 +14,7 @@ import {
   advanceDueDate,
   allocateWalletBalanceAcrossBills,
   buildUpcomingItems,
+  canSkipRecurringItem,
   computeSubscriptionBurnTotals,
   computeSubscriptionMetrics,
   estimateVariableBillMinor,
@@ -109,6 +110,8 @@ export interface PaydayPlanSnapshot {
   period: PeriodRow;
   spendableBeforeMinor: number | null;
   salaryAmountHomeMinor: number;
+  salaryOriginalAmountMinor?: number | null;
+  salaryOriginalCurrency?: string | null;
   billsReservedMinor: number;
   creditOwedMinor: number;
   setAsidesMinor: number;
@@ -1239,6 +1242,16 @@ export async function skipRecurringOccurrence(
       };
     }
 
+    if (!canSkipRecurringItem(item)) {
+      return {
+        ok: false as const,
+        status: 409,
+        code: "SALARY_CANNOT_BE_SKIPPED",
+        error:
+          "A salary cannot be skipped. Record it when it arrives, or change its expected date.",
+      };
+    }
+
     if (occurrenceDate !== item.nextDueDate) {
       return {
         ok: false as const,
@@ -1415,6 +1428,7 @@ export async function listUpcoming(
       defaultAccountId: r.defaultAccountId,
       categoryId: r.categoryId,
       isVariable: r.isVariable,
+      startsPeriod: r.startsPeriod,
       active: r.active,
     })),
     creditStatements,

@@ -511,19 +511,21 @@ export function PlanManager({
                               ? t("receivedButton")
                               : t("paidButton")}
                           </Button>
-                          <Button
-                            type="button"
-                            size="sm"
-                            variant="ghost"
-                            aria-label={t("skipActionFor", {
-                              title: item.title,
-                              date: item.date,
-                            })}
-                            onClick={() => setSkippingItem(item)}
-                            className="text-xs text-muted-foreground"
-                          >
-                            {t("skipThisTimeButton")}
-                          </Button>
+                          {!item.startsPeriod ? (
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="ghost"
+                              aria-label={t("skipActionFor", {
+                                title: item.title,
+                                date: item.date,
+                              })}
+                              onClick={() => setSkippingItem(item)}
+                              className="text-xs text-muted-foreground"
+                            >
+                              {t("skipThisTimeButton")}
+                            </Button>
+                          ) : null}
                         </div>
                       ) : null}
                     </li>
@@ -1049,6 +1051,7 @@ export function PlanManager({
               </label>
               <AmountInput
                 id={`${idPrefix}-amount`}
+                currency={currency}
                 required
                 value={amountInput}
                 onChange={(e) => setAmountInput(e.target.value)}

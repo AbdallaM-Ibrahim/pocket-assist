@@ -24,6 +24,7 @@ import {
 import {
   computeCatchUpAdjustments,
   computeCatchUpSpendingGap,
+  validateCatchUpNamedSpends,
 } from "@/domain/plan";
 import type { ApiAccount, ApiCategory } from "@/lib/api-types";
 import { notifyDataChanged } from "@/lib/events";
@@ -120,20 +121,10 @@ export function CatchUpFlow({
     return map;
   }, [accounts, enteredByAccount]);
 
-  // Live gap calculation using the shared domain rule (never produces artificial positive adjustment when spends exceed gap).
-  const liveGapByAccount = useMemo(() => {
-    const accInputs = accounts.map((acc) => {
-      const parsed = parseDecimalToMinorUnits(
-        enteredByAccount[acc.id] ?? "",
-        acc.currency,
-      );
-      return {
-        accountId: acc.id,
-        type: acc.type,
-        calculatedBalanceMinor: acc.balanceMinor,
-        enteredBalanceMinor: parsed ?? acc.balanceMinor,
-      };
-    });
+  // Live per-account validation and gap preview using the exact same domain rules as the server.
+  const { liveGapByAccount, liveNamedSpendErrorByAccount } = useMemo(() => {
+    const gapMap = new Map<string, number>();
+    const errMap = new Map<string, string>();
 
     const parsedSpends = namedSpends
       .map((s) => {
@@ -150,27 +141,31 @@ export function CatchUpFlow({
       })
       .filter((v): v is NonNullable<typeof v> => v !== null);
 
-    // Clamp displayed named spend totals to each account's spending gap so UI never displays an artificial positive adjustment.
-    const clampedSpends: typeof parsedSpends = [];
-    const usedByAccount = new Map<string, bigint>();
-    for (const spend of parsedSpends) {
-      const maxGap = spendingGapByAccount.get(spend.accountId) ?? BigInt(0);
-      const alreadyUsed = usedByAccount.get(spend.accountId) ?? BigInt(0);
-      const remaining = maxGap > alreadyUsed ? maxGap - alreadyUsed : BigInt(0);
-      if (remaining <= BigInt(0)) continue;
-      const take =
-        BigInt(spend.amountMinor) <= remaining
-          ? spend.amountMinor
-          : Number(remaining);
-      usedByAccount.set(spend.accountId, alreadyUsed + BigInt(take));
-      clampedSpends.push({ ...spend, amountMinor: take });
+    for (const acc of accounts) {
+      const parsed = parseDecimalToMinorUnits(
+        enteredByAccount[acc.id] ?? "",
+        acc.currency,
+      );
+      const accInput = {
+        accountId: acc.id,
+        type: acc.type,
+        calculatedBalanceMinor: acc.balanceMinor,
+        enteredBalanceMinor: parsed ?? acc.balanceMinor,
+      };
+      const spendsForAcc = parsedSpends.filter((s) => s.accountId === acc.id);
+      const validation = validateCatchUpNamedSpends([accInput], spendsForAcc);
+      if (!validation.ok) {
+        errMap.set(acc.id, t("validationSpendExceedsGap"));
+        continue;
+      }
+      const adjustments = computeCatchUpAdjustments([accInput], spendsForAcc);
+      gapMap.set(acc.id, adjustments[0]?.adjustmentAmountMinor ?? 0);
     }
 
-    const adjustments = computeCatchUpAdjustments(accInputs, clampedSpends);
-    return new Map(
-      adjustments.map((a) => [a.accountId, a.adjustmentAmountMinor]),
-    );
-  }, [accounts, enteredByAccount, namedSpends, spendingGapByAccount]);
+    return { liveGapByAccount: gapMap, liveNamedSpendErrorByAccount: errMap };
+  }, [accounts, enteredByAccount, namedSpends, t]);
+
+  const hasLiveNamedSpendError = liveNamedSpendErrorByAccount.size > 0;
 
   function clearFieldError(fieldId: string) {
     setFieldErrors((prev) => {
@@ -381,6 +376,7 @@ export function CatchUpFlow({
         <CardContent className="space-y-5">
           {accounts.map((acc) => {
             const untrackedGap = liveGapByAccount.get(acc.id) ?? 0;
+            const liveNamedErr = liveNamedSpendErrorByAccount.get(acc.id);
             const rawDiff = rawDiffByAccount.get(acc.id) ?? 0;
             const namedTotal = namedTotalByAccount.get(acc.id) ?? 0;
             const inputId = `${idPrefix}-acc-${acc.id}`;
@@ -464,39 +460,53 @@ export function CatchUpFlow({
                   ) : null}
                 </div>
 
-                {rawDiff !== 0 ? (
-                  <dl className="grid gap-1 rounded-lg border border-border bg-muted/30 px-3 py-2 text-xs sm:grid-cols-3">
-                    <div className="flex items-center justify-between gap-2 sm:flex-col sm:items-start">
-                      <dt className="text-muted-foreground">{t("gapLabel")}</dt>
-                      <dd className="font-medium text-foreground">
-                        {rawDiff > 0 ? "+" : ""}
-                        <Amount minorUnits={rawDiff} currency={acc.currency} />
-                      </dd>
-                    </div>
-                    <div className="flex items-center justify-between gap-2 sm:flex-col sm:items-start">
-                      <dt className="text-muted-foreground">
-                        {t("namedAmountLabel")}
-                      </dt>
-                      <dd className="font-medium text-foreground">
-                        <Amount
-                          minorUnits={namedTotal}
-                          currency={acc.currency}
-                        />
-                      </dd>
-                    </div>
-                    <div className="flex items-center justify-between gap-2 sm:flex-col sm:items-start">
-                      <dt className="text-muted-foreground">
-                        {t("willRecordUntrackedLabel")}
-                      </dt>
-                      <dd className="font-semibold text-foreground">
-                        {untrackedGap > 0 ? "+" : ""}
-                        <Amount
-                          minorUnits={untrackedGap}
-                          currency={acc.currency}
-                        />
-                      </dd>
-                    </div>
-                  </dl>
+                {rawDiff !== 0 || liveNamedErr ? (
+                  <div className="space-y-1.5">
+                    <dl className="grid gap-1 rounded-lg border border-border bg-muted/30 px-3 py-2 text-xs sm:grid-cols-3">
+                      <div className="flex items-center justify-between gap-2 sm:flex-col sm:items-start">
+                        <dt className="text-muted-foreground">
+                          {t("gapLabel")}
+                        </dt>
+                        <dd className="font-medium text-foreground">
+                          {rawDiff > 0 ? "+" : ""}
+                          <Amount
+                            minorUnits={rawDiff}
+                            currency={acc.currency}
+                          />
+                        </dd>
+                      </div>
+                      <div className="flex items-center justify-between gap-2 sm:flex-col sm:items-start">
+                        <dt className="text-muted-foreground">
+                          {t("namedAmountLabel")}
+                        </dt>
+                        <dd className="font-medium text-foreground">
+                          <Amount
+                            minorUnits={namedTotal}
+                            currency={acc.currency}
+                          />
+                        </dd>
+                      </div>
+                      {!liveNamedErr ? (
+                        <div className="flex items-center justify-between gap-2 sm:flex-col sm:items-start">
+                          <dt className="text-muted-foreground">
+                            {t("willRecordUntrackedLabel")}
+                          </dt>
+                          <dd className="font-semibold text-foreground">
+                            {untrackedGap > 0 ? "+" : ""}
+                            <Amount
+                              minorUnits={untrackedGap}
+                              currency={acc.currency}
+                            />
+                          </dd>
+                        </div>
+                      ) : null}
+                    </dl>
+                    {liveNamedErr ? (
+                      <p role="alert" className="text-xs text-destructive">
+                        {liveNamedErr}
+                      </p>
+                    ) : null}
+                  </div>
                 ) : null}
 
                 {fieldErr ? (
@@ -535,6 +545,10 @@ export function CatchUpFlow({
               const accSelectErrId = `${accSelectId}-err`;
               const amtId = `${idPrefix}-sp-amt-${idx}`;
               const amtErrId = `${amtId}-err`;
+              const spendCurrency =
+                accounts.find((a) => a.id === spend.accountId)?.currency ??
+                accounts[0]?.currency ??
+                "EGP";
               const accSelectErr = fieldErrors[accSelectId];
               const amtErr = fieldErrors[amtId];
 
@@ -596,6 +610,7 @@ export function CatchUpFlow({
                       </label>
                       <AmountInput
                         id={amtId}
+                        currency={spendCurrency}
                         value={spend.amountInput}
                         aria-invalid={amtErr ? "true" : "false"}
                         aria-describedby={amtErr ? amtErrId : undefined}
@@ -706,7 +721,7 @@ export function CatchUpFlow({
         <Button
           type="submit"
           size="lg"
-          disabled={submitting}
+          disabled={submitting || hasLiveNamedSpendError}
           className="min-h-12 px-8"
         >
           {submitting ? t("submitting") : t("submitButton")}

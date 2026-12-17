@@ -43,7 +43,13 @@ import type {
 } from "@/lib/api-types";
 import { notifyDataChanged } from "@/lib/events";
 import {
+  createFreshEntryId,
+  prepareDraftForSave,
+  resolveRestorableDraft,
+} from "@/domain/quick-entry-draft";
+import {
   EXPECTED_USER_ID_HEADER,
+  listOfflineEntriesForUser,
   loadQuickEntryCache,
   saveQuickEntryCache,
 } from "@/lib/offline-store";
@@ -171,7 +177,9 @@ function QuickEntryForm({
   const [amountLimitHit, setAmountLimitHit] = useState(false);
   const [dateTouched, setDateTouched] = useState(false);
 
-  const [entryId] = useState<string>(() => crypto.randomUUID());
+  const [entryId, setEntryId] = useState<string>(() =>
+    createFreshEntryId(() => crypto.randomUUID()),
+  );
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -181,17 +189,21 @@ function QuickEntryForm({
       availableCategories: ApiCategory[],
       fallbackAccountId: string,
       today: string,
+      queuedEntryIds: ReadonlySet<string>,
     ) => {
-      const draft = loadQuickEntryDraft(userId);
-      if (!draft) return;
-      const hasContent =
-        draft.amountInput.trim().length > 0 ||
-        draft.note.trim().length > 0 ||
-        draft.selectedCategoryId.length > 0 ||
-        draft.type !== "expense" ||
-        (draft.dateStr.length > 0 && draft.dateStr !== today);
-      if (!hasContent) return;
+      const decision = resolveRestorableDraft({
+        draft: loadQuickEntryDraft(userId),
+        queuedEntryIds,
+        todayIso: today,
+      });
+      if (decision.status === "discard_queued") {
+        clearQuickEntryDraft(userId);
+        return;
+      }
+      if (decision.status !== "restore") return;
 
+      const { draft, entryId: restoredId } = decision;
+      setEntryId(restoredId);
       setType(draft.type);
       setAmountInput(draft.amountInput);
       const validAccId =
@@ -227,7 +239,10 @@ function QuickEntryForm({
     let cancelled = false;
 
     async function loadFromCache(): Promise<boolean> {
-      const cached = await loadQuickEntryCache(userId);
+      const [cached, queuedEntries] = await Promise.all([
+        loadQuickEntryCache(userId),
+        listOfflineEntriesForUser(userId),
+      ]);
       if (cancelled || !cached || cached.accounts.length === 0) {
         return false;
       }
@@ -261,6 +276,7 @@ function QuickEntryForm({
         cached.categories,
         defaultAcc,
         deviceToday,
+        new Set(queuedEntries.map((e) => e.id)),
       );
       return true;
     }
@@ -290,7 +306,7 @@ function QuickEntryForm({
       }
 
       try {
-        const [meRes, accRes, catRes, txRes, rateRes, planRes] =
+        const [meRes, accRes, catRes, txRes, rateRes, planRes, queuedEntries] =
           await Promise.all([
             fetch("/api/v1/me"),
             fetch("/api/v1/accounts?view=options"),
@@ -298,6 +314,7 @@ function QuickEntryForm({
             fetch("/api/v1/transactions?limit=1"),
             fetch("/api/v1/rates"),
             fetch("/api/v1/plan"),
+            listOfflineEntriesForUser(userId),
           ]);
 
         if (cancelled) return;
@@ -365,6 +382,7 @@ function QuickEntryForm({
           catData.categories,
           defaultAcc,
           planData?.todayIso ?? todayIso,
+          new Set(queuedEntries.map((e) => e.id)),
         );
 
         // Cache last known options + safe-to-spend for offline quick entry (verified owner only).
@@ -403,30 +421,29 @@ function QuickEntryForm({
     };
   }, [applyDraftIfPresent, tCommon, tOffline, todayIso, userId, verifySessionUser]);
 
-  // E7: Persist one unsaved draft per user in sessionStorage.
+  // Persist one unsaved expense/income draft per user in sessionStorage.
+  // Transfers are never saved to the draft.
   useEffect(() => {
     if (loading || !userId) return;
-    const isDirty =
-      amountInput.trim().length > 0 ||
-      note.trim().length > 0 ||
-      selectedCategoryId.length > 0 ||
-      type !== "expense" ||
-      (dateStr.length > 0 && dateStr !== serverToday);
-    if (isDirty) {
-      saveQuickEntryDraft(userId, {
-        type,
-        amountInput,
-        accountId,
-        selectedCategoryId,
-        dateStr,
-        note,
-      });
+    const draft = prepareDraftForSave({
+      id: entryId,
+      type,
+      amountInput,
+      accountId,
+      selectedCategoryId,
+      dateStr,
+      note,
+      todayIso: serverToday,
+    });
+    if (draft) {
+      saveQuickEntryDraft(userId, draft);
     } else {
       clearQuickEntryDraft(userId);
     }
   }, [
     loading,
     userId,
+    entryId,
     type,
     amountInput,
     accountId,
@@ -438,6 +455,7 @@ function QuickEntryForm({
 
   const handleClearDraft = useCallback(() => {
     clearQuickEntryDraft(userId);
+    setEntryId(createFreshEntryId(() => crypto.randomUUID()));
     setDraftRestored(false);
     setType("expense");
     setAmountInput("");
@@ -1048,6 +1066,7 @@ function QuickEntryForm({
           response.status === 409 &&
           errBody?.code === "SESSION_USER_MISMATCH"
         ) {
+          clearQuickEntryDraft(userId);
           window.location.reload();
           return;
         }
@@ -1055,8 +1074,15 @@ function QuickEntryForm({
         return;
       }
 
+      const resBody = (await response.json().catch(() => null)) as {
+        idempotentReplay?: boolean;
+      } | null;
       clearQuickEntryDraft(userId);
-      onAnnounce(t("savedStatus"));
+      onAnnounce(
+        resBody?.idempotentReplay || response.status === 200
+          ? t("alreadySavedStatus")
+          : t("savedStatus"),
+      );
       notifyDataChanged();
       void triggerReplay();
       router.refresh();
@@ -1356,6 +1382,7 @@ function QuickEntryForm({
                 </label>
                 <AmountInput
                   id={receivedInputId}
+                  currency={destAccount.currency}
                   value={receivedInput}
                   onChange={(e) => handleReceivedChange(e.target.value)}
                   placeholder="0.00"

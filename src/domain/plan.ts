@@ -722,6 +722,22 @@ export function computePaydaySpendableBeforeMinor(params: {
 }
 
 /**
+ * Computes the salary's contribution in home currency as the exact change in
+ * converted spendable cash (post − pre), so FX rounding cannot make the receipt
+ * lines differ from the total by a minor unit.
+ */
+export function computePaydaySalaryContributionMinor(params: {
+  preSpendableCashMinor: number;
+  postSpendableCashMinor: number;
+}): number {
+  return toSafeInteger(
+    BigInt(params.postSpendableCashMinor) -
+      BigInt(params.preSpendableCashMinor),
+    "Payday salary contribution",
+  );
+}
+
+/**
  * Computes the payday receipt final safe-to-spend total from its displayed lines.
  */
 export function computePaydayReceiptSafeToSpend(params: {
@@ -741,6 +757,72 @@ export function computePaydayReceiptSafeToSpend(params: {
       BigInt(params.savingMinor),
     "Payday receipt safe to spend",
   );
+}
+
+export interface PaydayReceiptSnapshotInput {
+  spendableBeforeMinor: number | null;
+  salaryAmountHomeMinor: number;
+  salaryOriginalAmountMinor?: number | null;
+  salaryOriginalCurrency?: string | null;
+  billsReservedMinor: number;
+  creditOwedMinor: number;
+  setAsidesMinor: number;
+  savingMinor: number;
+  sweptMinor: number;
+  safeToSpendAfterMinor: number;
+  safeToSpendAfterIncomplete: boolean;
+}
+
+export interface PaydayReceipt {
+  spendableBeforeMinor: number | null;
+  salaryAmountHomeMinor: number;
+  salaryOriginalAmountMinor: number | null;
+  salaryOriginalCurrency: string | null;
+  billsReservedMinor: number;
+  creditOwedMinor: number;
+  setAsidesMinor: number;
+  savingMinor: number;
+  sweptMinor: number;
+  safeToSpendAfterMinor: number;
+  safeToSpendAfterIncomplete: boolean;
+}
+
+/**
+ * Builds the payday receipt lines solely from a stored snapshot:
+ * - Never mixes in live salary edits.
+ * - For legacy snapshots stored before `spendableBeforeMinor` existed:
+ *   derives `spendableBeforeMinor` from the stored totals when the snapshot is
+ *   complete, and omits it (`null`) when incomplete.
+ */
+export function buildPaydayReceipt(
+  snapshot: PaydayReceiptSnapshotInput,
+): PaydayReceipt {
+  let spendableBeforeMinor = snapshot.spendableBeforeMinor;
+  if (spendableBeforeMinor === null && !snapshot.safeToSpendAfterIncomplete) {
+    spendableBeforeMinor = toSafeInteger(
+      BigInt(snapshot.safeToSpendAfterMinor) -
+        BigInt(snapshot.salaryAmountHomeMinor) +
+        BigInt(snapshot.billsReservedMinor) +
+        BigInt(snapshot.creditOwedMinor) +
+        BigInt(snapshot.setAsidesMinor) +
+        BigInt(snapshot.savingMinor),
+      "Derived spendable before salary",
+    );
+  }
+
+  return {
+    spendableBeforeMinor,
+    salaryAmountHomeMinor: snapshot.salaryAmountHomeMinor,
+    salaryOriginalAmountMinor: snapshot.salaryOriginalAmountMinor ?? null,
+    salaryOriginalCurrency: snapshot.salaryOriginalCurrency ?? null,
+    billsReservedMinor: snapshot.billsReservedMinor,
+    creditOwedMinor: snapshot.creditOwedMinor,
+    setAsidesMinor: snapshot.setAsidesMinor,
+    savingMinor: snapshot.savingMinor,
+    sweptMinor: snapshot.sweptMinor,
+    safeToSpendAfterMinor: snapshot.safeToSpendAfterMinor,
+    safeToSpendAfterIncomplete: snapshot.safeToSpendAfterIncomplete,
+  };
 }
 
 export type PotEntryKind = "floor" | "sweep" | "manual" | "withdraw" | "invest";
@@ -921,6 +1003,7 @@ export interface AffordCheckResult {
   purchaseMinor: number;
   daysLeft: number;
   dailySpendUsedMinor: number;
+  usedDailyAllowanceFallback: boolean;
   usualSpendingUntilSalaryMinor: number;
   projectedLowestMinor: number;
   afterPurchaseMinor: number;
@@ -968,6 +1051,7 @@ export function computeAffordCheck(params: {
     purchaseMinor: params.amountMinor,
     daysLeft: days,
     dailySpendUsedMinor,
+    usedDailyAllowanceFallback: params.usualDailySpendMinor === null,
     usualSpendingUntilSalaryMinor: toSafeInteger(
       usualSpendingUntilSalary,
       "Usual spending until salary",

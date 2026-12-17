@@ -211,23 +211,25 @@ export function HomeUpcoming({
                             ? tPlan("receivedButton")
                             : tPlan("paidButton")}
                         </Button>
-                        <Button
-                          type="button"
-                          size="sm"
-                          variant="ghost"
-                          disabled={offlineDisabled}
-                          aria-describedby={
-                            offlineDisabled ? offlineNoteId : undefined
-                          }
-                          aria-label={tPlan("skipActionFor", {
-                            title: item.title,
-                            date: item.date,
-                          })}
-                          onClick={() => setSkippingItem(item)}
-                          className="text-xs text-muted-foreground"
-                        >
-                          {tPlan("skipThisTimeButton")}
-                        </Button>
+                        {!item.startsPeriod ? (
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="ghost"
+                            disabled={offlineDisabled}
+                            aria-describedby={
+                              offlineDisabled ? offlineNoteId : undefined
+                            }
+                            aria-label={tPlan("skipActionFor", {
+                              title: item.title,
+                              date: item.date,
+                            })}
+                            onClick={() => setSkippingItem(item)}
+                            className="text-xs text-muted-foreground"
+                          >
+                            {tPlan("skipThisTimeButton")}
+                          </Button>
+                        ) : null}
                       </div>
                     ) : null}
                   </li>

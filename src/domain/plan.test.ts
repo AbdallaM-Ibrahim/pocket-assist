@@ -1,14 +1,17 @@
 import { describe, expect, it } from "vitest";
 import { computeAccountBalanceMinor } from "./accounts";
+import { convertMinorUnits } from "./exchange";
 import { MAX_AMOUNT_MINOR } from "./money";
 import {
   assembleSafeToSpendInputs,
+  buildPaydayReceipt,
   computeAffordCheck,
   computeCatchUpAdjustments,
   computeCatchUpSpendingGap,
   computeLateSalaryState,
   computeOverspendGoalDays,
   computePaydayReceiptSafeToSpend,
+  computePaydaySalaryContributionMinor,
   computePaydaySpendableBeforeMinor,
   computePaydaySweepAndFloor,
   computePerDayAllowance,
@@ -916,5 +919,149 @@ describe("plan domain rules (Milestone 4)", () => {
         savingMinor: 400_000,
       }),
     ).toBe(1_950_000);
+  });
+
+  it("builds payday receipt from snapshot with FX rounding delta, edited-saving consistency, and legacy derivation", () => {
+    // Case 1: USD 0.04 already held + USD 0.04 salary at 50.125 -> total 4.01 EGP (401 minor)
+    const preCash = convertMinorUnits(4, "USD", "EGP", "50.125"); // 201
+    const postCash = convertMinorUnits(8, "USD", "EGP", "50.125"); // 401
+    expect(preCash).toBe(201);
+    expect(postCash).toBe(401);
+
+    const spendableBefore = computePaydaySpendableBeforeMinor({
+      preSpendableCashMinor: preCash,
+      prePotBalanceMinor: 0,
+      sweepMinor: 0,
+    });
+    const salaryContribution = computePaydaySalaryContributionMinor({
+      preSpendableCashMinor: preCash,
+      postSpendableCashMinor: postCash,
+    });
+    expect(salaryContribution).toBe(200);
+
+    const fxReceipt = buildPaydayReceipt({
+      spendableBeforeMinor: spendableBefore,
+      salaryAmountHomeMinor: salaryContribution,
+      salaryOriginalAmountMinor: 4,
+      salaryOriginalCurrency: "USD",
+      billsReservedMinor: 0,
+      creditOwedMinor: 0,
+      setAsidesMinor: 0,
+      savingMinor: 0,
+      sweptMinor: 0,
+      safeToSpendAfterMinor: postCash,
+      safeToSpendAfterIncomplete: false,
+    });
+    expect(fxReceipt.spendableBeforeMinor).toBe(201);
+    expect(fxReceipt.salaryAmountHomeMinor).toBe(200);
+    expect(fxReceipt.salaryOriginalAmountMinor).toBe(4);
+    expect(fxReceipt.salaryOriginalCurrency).toBe("USD");
+    expect(
+      computePaydayReceiptSafeToSpend({
+        spendableBeforeMinor: fxReceipt.spendableBeforeMinor!,
+        salaryAmountHomeMinor: fxReceipt.salaryAmountHomeMinor,
+        billsReservedMinor: fxReceipt.billsReservedMinor,
+        creditOwedMinor: fxReceipt.creditOwedMinor,
+        setAsidesMinor: fxReceipt.setAsidesMinor,
+        savingMinor: fxReceipt.savingMinor,
+      }),
+    ).toBe(401);
+
+    // Case 2: salary 1000, opening 100, saving 200 -> safeToSpendAfter = 900.
+    // Even after live salary tx is edited to 1200, changing saving to 300 keeps snapshot
+    // at salary 1000, opening 100, saving 300, safeToSpendAfter = 800.
+    const editedSavingReceipt = buildPaydayReceipt({
+      spendableBeforeMinor: 10_000,
+      salaryAmountHomeMinor: 100_000,
+      billsReservedMinor: 0,
+      creditOwedMinor: 0,
+      setAsidesMinor: 0,
+      savingMinor: 30_000,
+      sweptMinor: 0,
+      safeToSpendAfterMinor: 80_000,
+      safeToSpendAfterIncomplete: false,
+    });
+    expect(
+      computePaydayReceiptSafeToSpend({
+        spendableBeforeMinor: editedSavingReceipt.spendableBeforeMinor!,
+        salaryAmountHomeMinor: editedSavingReceipt.salaryAmountHomeMinor,
+        billsReservedMinor: editedSavingReceipt.billsReservedMinor,
+        creditOwedMinor: editedSavingReceipt.creditOwedMinor,
+        setAsidesMinor: editedSavingReceipt.setAsidesMinor,
+        savingMinor: editedSavingReceipt.savingMinor,
+      }),
+    ).toBe(editedSavingReceipt.safeToSpendAfterMinor);
+
+    // Case 3: legacy snapshot with no stored spendableBeforeMinor
+    const legacyComplete = buildPaydayReceipt({
+      spendableBeforeMinor: null,
+      salaryAmountHomeMinor: 100_000,
+      billsReservedMinor: 20_000,
+      creditOwedMinor: 5_000,
+      setAsidesMinor: 5_000,
+      savingMinor: 20_000,
+      sweptMinor: 0,
+      safeToSpendAfterMinor: 60_000,
+      safeToSpendAfterIncomplete: false,
+    });
+    expect(legacyComplete.spendableBeforeMinor).toBe(10_000);
+    expect(
+      computePaydayReceiptSafeToSpend({
+        spendableBeforeMinor: legacyComplete.spendableBeforeMinor!,
+        salaryAmountHomeMinor: legacyComplete.salaryAmountHomeMinor,
+        billsReservedMinor: legacyComplete.billsReservedMinor,
+        creditOwedMinor: legacyComplete.creditOwedMinor,
+        setAsidesMinor: legacyComplete.setAsidesMinor,
+        savingMinor: legacyComplete.savingMinor,
+      }),
+    ).toBe(60_000);
+
+    // Legacy incomplete snapshot still omits spendableBeforeMinor
+    const legacyIncomplete = buildPaydayReceipt({
+      spendableBeforeMinor: null,
+      salaryAmountHomeMinor: 100_000,
+      billsReservedMinor: 20_000,
+      creditOwedMinor: 0,
+      setAsidesMinor: 0,
+      savingMinor: 20_000,
+      sweptMinor: 0,
+      safeToSpendAfterMinor: 60_000,
+      safeToSpendAfterIncomplete: true,
+    });
+    expect(legacyIncomplete.spendableBeforeMinor).toBeNull();
+  });
+
+  it("rejects catch-up named spends that exceed a credit account's spending gap (100 -> 150 owed with 70 named)", () => {
+    const accounts = [
+      {
+        accountId: "cc-1",
+        type: "credit" as const,
+        calculatedBalanceMinor: 10_000, // 100.00 owed
+        enteredBalanceMinor: 15_000, // 150.00 owed -> spending gap is 50.00
+      },
+    ];
+    expect(computeCatchUpSpendingGap("credit", 10_000, 15_000)).toBe(
+      BigInt(5_000),
+    );
+    expect(
+      validateCatchUpNamedSpends(accounts, [
+        { accountId: "cc-1", amountMinor: 7_000, categoryId: "cat-1" },
+      ]),
+    ).toEqual({
+      ok: false,
+      code: "NAMED_SPEND_EXCEEDS_GAP",
+      accountId: "cc-1",
+    });
+    // Valid split <= 50.00 passes and leaves remaining gap as Untracked
+    expect(
+      validateCatchUpNamedSpends(accounts, [
+        { accountId: "cc-1", amountMinor: 3_000, categoryId: "cat-1" },
+      ]),
+    ).toEqual({ ok: true });
+    expect(
+      computeCatchUpAdjustments(accounts, [
+        { accountId: "cc-1", amountMinor: 3_000, categoryId: "cat-1" },
+      ]),
+    ).toEqual([{ accountId: "cc-1", adjustmentAmountMinor: 2_000 }]);
   });
 });

@@ -26,6 +26,7 @@ import type {
 } from "@/lib/api-types";
 import { DATA_CHANGED_EVENT, notifyDataChanged } from "@/lib/events";
 import { closeOutstandingNotifications } from "@/lib/push-client";
+import { clearQuickEntryDraft } from "@/lib/quick-entry-draft";
 import {
   broadcastSessionEvent,
   clearOfflineEntriesForUser,
@@ -168,11 +169,12 @@ export function OfflineProvider({
   }, []);
 
   const reloadShellForMismatch = useCallback(() => {
+    clearQuickEntryDraft(userId);
     void closeOutstandingNotifications();
     if (typeof window !== "undefined") {
       window.location.reload();
     }
-  }, []);
+  }, [userId]);
 
   // O1: Verify current session user against server GET /api/v1/me.
   const verifySessionUser = useCallback(async (): Promise<
@@ -473,6 +475,7 @@ export function OfflineProvider({
   const clearUserOfflineData = useCallback(async () => {
     signedOutRef.current = true;
     clearRetryTimer();
+    clearQuickEntryDraft(userId);
     await Promise.all([
       clearOfflineEntriesForUser(userId),
       clearQuickEntryCache(userId),

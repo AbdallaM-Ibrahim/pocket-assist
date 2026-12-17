@@ -726,7 +726,7 @@ describe("computeWeeklyRecap", () => {
       averageMonthlyPotGrowthMinor: 400_000,
       untrackedCategoryId: "cat-u",
       homeCurrency: "EGP",
-      earliestActivityDate: "2026-12-11",
+      accountCreatedOn: "2026-12-11",
     });
 
     expect(recap.weekStart).toBe("2026-12-14");
@@ -747,14 +747,16 @@ describe("computeWeeklyRecap", () => {
       averageMonthlyPotGrowthMinor: 400_000,
       untrackedCategoryId: "cat-u",
       homeCurrency: "EGP",
-      earliestActivityDate: "2026-12-11",
+      accountCreatedOn: "2026-12-11",
     });
     expect(fullWeekRecap.previousWeekComparison).toBe("comparable");
     expect(fullWeekRecap.spentPreviousWeekMinor).toBe(157_352);
 
-    // When the account is younger than the previous week (started Dec 15), show no comparison.
+    // When the sign-in account is younger than the previous week (created Dec 15),
+    // even a backdated transaction in last week does not create a comparison.
     const youngAccountRecap = computeWeeklyRecap({
       transactions: [
+        makeTx({ id: "t-backdated", occurredOn: "2026-12-08", amountMinor: 50_000, categoryId: "cat-fd", categoryName: "Food & Dining" }),
         makeTx({ id: "t7", occurredOn: "2026-12-15", amountMinor: 28_000, categoryId: "cat-fd", categoryName: "Food & Dining" }),
       ],
       potEntries: [],
@@ -763,10 +765,49 @@ describe("computeWeeklyRecap", () => {
       averageMonthlyPotGrowthMinor: 0,
       untrackedCategoryId: "cat-u",
       homeCurrency: "EGP",
-      earliestActivityDate: "2026-12-15",
+      accountCreatedOn: "2026-12-15",
     });
     expect(youngAccountRecap.previousWeekComparison).toBe("none");
     expect(youngAccountRecap.spentDeltaMinor).toBeNull();
+  });
+
+  it("marks weekly recap comparison unavailable when a missing rate affects last week's same days while keeping this week's total", () => {
+    const recap = computeWeeklyRecap({
+      transactions: [
+        // Last week same-days (Mon Dec 7..Thu Dec 10): foreign tx with missing rate
+        makeTx({
+          id: "t-prev-missing",
+          occurredOn: "2026-12-08",
+          amountMinor: 10_000,
+          currency: "EUR",
+          amountHomeMinor: null,
+          categoryId: "cat-fd",
+          categoryName: "Food & Dining",
+        }),
+        // This week (Mon Dec 14..Thu Dec 17): complete home-currency spend
+        makeTx({
+          id: "t-this-complete",
+          occurredOn: "2026-12-15",
+          amountMinor: 35_000,
+          currency: "EGP",
+          amountHomeMinor: 35_000,
+          categoryId: "cat-fd",
+          categoryName: "Food & Dining",
+        }),
+      ],
+      potEntries: [],
+      todayIso: "2026-12-17",
+      dismissedRecapWeek: null,
+      averageMonthlyPotGrowthMinor: 0,
+      untrackedCategoryId: "cat-u",
+      homeCurrency: "EGP",
+      accountCreatedOn: "2026-12-01",
+    });
+
+    expect(recap.spentThisWeekMinor).toBe(35_000);
+    expect(recap.previousWeekComparison).toBe("unavailable");
+    expect(recap.spentDeltaMinor).toBeNull();
+    expect(recap.missingRatePairs).toEqual(["EUR->EGP"]);
   });
 });
 
@@ -788,6 +829,32 @@ describe("computeCategorySpending young-period fallback (E5)", () => {
     expect(result.window.from).toBe("2026-11-18");
     expect(result.window.to).toBe("2026-12-17");
     expect(result.totalSpentMinor).toBe(23_000);
+    expect(result.previousPeriodCount).toBe(0);
+    for (const row of result.rows) {
+      expect(row.previousAverageMinor).toBeNull();
+      expect(row.deltaMinor).toBeNull();
+      expect(row.deltaPercent).toBeNull();
+    }
+
+    // Even when older transactions exist (>30 days ago) and no period exists yet,
+    // the 30-day fallback withholds all previous-window comparisons and deltas.
+    const noPeriodsFallback = computeCategorySpending({
+      transactions: [
+        makeTx({ id: "t-very-old", occurredOn: "2026-10-25", amountMinor: 40_000, categoryId: "cat-gr", categoryName: "Groceries" }),
+        makeTx({ id: "t-recent", occurredOn: "2026-12-15", amountMinor: 12_000, categoryId: "cat-gr", categoryName: "Groceries" }),
+      ],
+      periods: [],
+      todayIso: "2026-12-17",
+      earliestHistoryDate: "2026-10-25",
+      untrackedCategoryId: "cat-u",
+      homeCurrency: "EGP",
+    });
+    expect(noPeriodsFallback.window.isFallback30Days).toBe(true);
+    expect(noPeriodsFallback.previousPeriodCount).toBe(0);
+    expect(noPeriodsFallback.rows).toHaveLength(1);
+    expect(noPeriodsFallback.rows[0]?.previousAverageMinor).toBeNull();
+    expect(noPeriodsFallback.rows[0]?.deltaMinor).toBeNull();
+    expect(noPeriodsFallback.rows[0]?.deltaPercent).toBeNull();
 
     // Once period is 7 days old (Dec 11..Dec 17 = 7 days), use the period window.
     const matureResult = computeCategorySpending({

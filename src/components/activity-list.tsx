@@ -860,6 +860,7 @@ function EditTransactionForm({
           </label>
           <AmountInput
             id={`${idPrefix}-edit-amt`}
+            currency={editAccount?.currency ?? editing.currency}
             required
             value={adjustmentAmountInput}
             onChange={(e) => setAdjustmentAmountInput(e.target.value)}
@@ -878,6 +879,7 @@ function EditTransactionForm({
           </label>
           <AmountInput
             id={`${idPrefix}-edit-amt`}
+            currency={editAccount?.currency ?? editing.currency}
             required
             value={paired.baseInput}
             onChange={(e) => paired.setBaseValue(e.target.value)}
@@ -898,6 +900,7 @@ function EditTransactionForm({
               </label>
               <AmountInput
                 id={`${idPrefix}-edit-base`}
+                currency={baseCurrency}
                 required
                 value={paired.baseInput}
                 onChange={(e) => paired.setBaseValue(e.target.value)}
@@ -916,6 +919,7 @@ function EditTransactionForm({
               </label>
               <AmountInput
                 id={`${idPrefix}-edit-counter`}
+                currency={counterCurrency}
                 required
                 value={paired.counterInput}
                 onChange={(e) => paired.setCounterValue(e.target.value)}

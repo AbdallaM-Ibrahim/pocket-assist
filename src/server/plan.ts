@@ -22,9 +22,11 @@ import {
 import { MAX_AMOUNT_MINOR, toSafeInteger } from "@/domain/money";
 import {
   assembleSafeToSpendInputs,
+  buildPaydayReceipt,
   computeCatchUpAdjustments,
   computeLateSalaryState,
   computeOverspendGoalDays,
+  computePaydaySalaryContributionMinor,
   computePaydaySpendableBeforeMinor,
   computePaydaySweepAndFloor,
   computePotAndGoalMetrics,
@@ -254,11 +256,15 @@ async function hydratePeriodLiveSalaryTx(
   };
 }
 
-function buildSnapshotFromPeriod(p: PeriodRow): PaydayPlanSnapshot {
-  return {
-    period: p,
+function buildSnapshotFromPeriod(
+  p: PeriodRow,
+  originalSalary?: { amountMinor: number; currency: string } | null,
+): PaydayPlanSnapshot {
+  const receipt = buildPaydayReceipt({
     spendableBeforeMinor: p.spendableBeforeMinor,
     salaryAmountHomeMinor: p.salaryAmountHomeMinor,
+    salaryOriginalAmountMinor: originalSalary?.amountMinor ?? null,
+    salaryOriginalCurrency: originalSalary?.currency ?? null,
     billsReservedMinor: p.billsReservedMinor,
     creditOwedMinor: p.creditOwedMinor,
     setAsidesMinor: p.setAsidesMinor,
@@ -266,6 +272,21 @@ function buildSnapshotFromPeriod(p: PeriodRow): PaydayPlanSnapshot {
     sweptMinor: p.sweptMinor,
     safeToSpendAfterMinor: p.safeToSpendAfterMinor,
     safeToSpendAfterIncomplete: p.safeToSpendAfterIncomplete,
+  });
+
+  return {
+    period: p,
+    spendableBeforeMinor: receipt.spendableBeforeMinor,
+    salaryAmountHomeMinor: receipt.salaryAmountHomeMinor,
+    salaryOriginalAmountMinor: receipt.salaryOriginalAmountMinor,
+    salaryOriginalCurrency: receipt.salaryOriginalCurrency,
+    billsReservedMinor: receipt.billsReservedMinor,
+    creditOwedMinor: receipt.creditOwedMinor,
+    setAsidesMinor: receipt.setAsidesMinor,
+    savingMinor: receipt.savingMinor,
+    sweptMinor: receipt.sweptMinor,
+    safeToSpendAfterMinor: receipt.safeToSpendAfterMinor,
+    safeToSpendAfterIncomplete: receipt.safeToSpendAfterIncomplete,
     sweepSkippedIncomplete: p.sweepSkippedIncomplete,
     missingRatePairs: p.missingRatePairs,
   };
@@ -1166,10 +1187,18 @@ export const executeSalaryPaydayTx: SalaryPaydayExecutor = async (params) => {
   );
 
   // Salary in home currency actually added to spendable cash (0 if receiving account is not spendable).
+  // When both pre and post snapshots are complete, use exact delta (after - before) so FX
+  // rounding never makes the receipt lines differ from the stored total by a minor unit.
   // N4: Never substitute a raw foreign amount if the rate is missing.
   let salaryAmountHomeMinor = 0;
   const snapshotMissingPairs = new Set(postSnapshot.summary.missingRatePairs);
-  if (salaryAccountIncludeInSpendable) {
+  const safeToSpendAfterIncomplete = postSnapshot.summary.incomplete;
+  if (!preSnapshot.summary.incomplete && !safeToSpendAfterIncomplete) {
+    salaryAmountHomeMinor = computePaydaySalaryContributionMinor({
+      preSpendableCashMinor: preSnapshot.summary.breakdown.spendableCashMinor,
+      postSpendableCashMinor: postSnapshot.summary.breakdown.spendableCashMinor,
+    });
+  } else if (salaryAccountIncludeInSpendable) {
     if (salaryAccountCurrency === homeCurrency) {
       salaryAmountHomeMinor = salaryAmountAccountMinor;
     } else {
@@ -1197,7 +1226,6 @@ export const executeSalaryPaydayTx: SalaryPaydayExecutor = async (params) => {
   }
 
   const finalMissingPairs = Array.from(snapshotMissingPairs).sort();
-  const safeToSpendAfterIncomplete = postSnapshot.summary.incomplete;
   const spendableBeforeMinor =
     preSnapshot.summary.incomplete || safeToSpendAfterIncomplete
       ? null
@@ -1226,9 +1254,17 @@ export const executeSalaryPaydayTx: SalaryPaydayExecutor = async (params) => {
     .where(and(eq(period.userId, userId), eq(period.id, createdPeriod.id)))
     .returning();
 
+  const originalSalary =
+    salaryAccountCurrency !== homeCurrency
+      ? {
+          amountMinor: salaryAmountAccountMinor,
+          currency: salaryAccountCurrency,
+        }
+      : null;
+
   return {
     ok: true as const,
-    snapshot: buildSnapshotFromPeriod(finalPeriod),
+    snapshot: buildSnapshotFromPeriod(finalPeriod, originalSalary),
     updatedItem,
   };
 };
@@ -1302,7 +1338,7 @@ export async function updatePeriodSaving(
 > {
   return db.transaction(async (tx) => {
     // I2: Every pot writer takes the user-settings row lock and validates pot balance >= 0.
-    const settings = await lockUserSettingsTx(tx, userId);
+    await lockUserSettingsTx(tx, userId);
 
     const [existing] = await tx
       .select()
@@ -1376,18 +1412,10 @@ export async function updatePeriodSaving(
       });
     }
 
-    const hydrated = await hydratePeriodLiveSalaryTx(
-      tx,
-      userId,
-      updated,
-      settings.homeCurrency,
-      [],
-    );
-
     return {
       ok: true as const,
-      period: hydrated,
-      paydayPlan: buildSnapshotFromPeriod(hydrated),
+      period: updated,
+      paydayPlan: buildSnapshotFromPeriod(updated),
     };
   });
 }

@@ -13,6 +13,7 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { ModalDialog } from "@/components/ui/modal-dialog";
 import { WeeklyRecapCard } from "@/components/weekly-recap-card";
+import { getTodayInTimeZone } from "@/domain/dates";
 import type { StreakSummary, WeeklyRecapSummary } from "@/domain/insights";
 import type {
   ApiAccountOption,
@@ -56,6 +57,13 @@ export function HomeDashboard({
 
   const [plan, setPlan] = useState<ApiPlanSummary>(initialPlan);
   const [loadedAt, setLoadedAt] = useState<Date>(() => new Date());
+  const [currentLocalDate, setCurrentLocalDate] = useState<string>(
+    initialPlan.todayIso,
+  );
+  const planTodayRef = useRef(initialPlan.todayIso);
+  useEffect(() => {
+    planTodayRef.current = plan.todayIso;
+  }, [plan.todayIso]);
   const [weeklyRecap, setWeeklyRecap] =
     useState<WeeklyRecapSummary>(initialWeeklyRecap);
   const [streak, setStreak] = useState<StreakSummary>(initialStreak);
@@ -94,6 +102,7 @@ export function HomeDashboard({
         const data = (await planRes.json()) as ApiPlanSummary;
         if (!controller.signal.aborted) {
           setPlan(data);
+          setCurrentLocalDate(data.todayIso);
           setLoadedAt(new Date());
         }
       }
@@ -119,6 +128,48 @@ export function HomeDashboard({
     return () => {
       window.removeEventListener(DATA_CHANGED_EVENT, handler);
       abortRef.current?.abort();
+    };
+  }, [reloadPlan]);
+
+  // Hide stale per-day figure and refresh when the tab becomes visible or local midnight passes.
+  useEffect(() => {
+    const getDeviceToday = () => {
+      try {
+        const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+        return getTodayInTimeZone(tz);
+      } catch {
+        return getTodayInTimeZone(null);
+      }
+    };
+
+    const checkLocalDate = () => {
+      const todayNow = getDeviceToday();
+      setCurrentLocalDate(todayNow);
+      if (
+        todayNow !== planTodayRef.current &&
+        (typeof navigator === "undefined" || navigator.onLine)
+      ) {
+        void reloadPlan();
+      }
+    };
+
+    const handleVisibility = () => {
+      if (document.visibilityState === "visible") {
+        checkLocalDate();
+      }
+    };
+
+    // Check immediately in case SSR date already differs, then on visibility/focus and every minute.
+    const initTimer = window.setTimeout(checkLocalDate, 0);
+    const interval = window.setInterval(checkLocalDate, 60_000);
+    document.addEventListener("visibilitychange", handleVisibility);
+    window.addEventListener("focus", checkLocalDate);
+
+    return () => {
+      window.clearTimeout(initTimer);
+      window.clearInterval(interval);
+      document.removeEventListener("visibilitychange", handleVisibility);
+      window.removeEventListener("focus", checkLocalDate);
     };
   }, [reloadPlan]);
 
@@ -148,6 +199,7 @@ export function HomeDashboard({
   const currency = plan.homeCurrency;
   const isIncomplete = plan.incomplete;
   const isOverspent = !isIncomplete && plan.safeToSpendMinor < 0;
+  const isSnapshotStaleDate = currentLocalDate !== plan.todayIso;
 
   const chips = [
     { key: "bills", label: t("chipBills"), amount: plan.breakdown.billsReservedMinor },
@@ -245,7 +297,9 @@ export function HomeDashboard({
             </div>
           ) : (
             <div className="flex flex-wrap items-center gap-x-3 gap-y-1 pt-1 text-sm text-muted-foreground">
-              {plan.nextSalary && plan.perDayMinor !== null ? (
+              {!isSnapshotStaleDate &&
+              plan.nextSalary &&
+              plan.perDayMinor !== null ? (
                 <>
                   <span>
                     {t.rich("perDayCaption", {

@@ -832,6 +832,7 @@ export function AccountsManager({
               </label>
               <AmountInput
                 id={`${formIdPrefix}-opening`}
+                currency={currency}
                 value={openingInput}
                 onChange={(e) => setOpeningInput(e.target.value)}
                 className="min-h-11 text-base"
@@ -928,6 +929,7 @@ export function AccountsManager({
                   </label>
                   <AmountInput
                     id={`${formIdPrefix}-limit`}
+                    currency={currency}
                     value={creditLimitInput}
                     onChange={(e) => setCreditLimitInput(e.target.value)}
                     placeholder="0.00"

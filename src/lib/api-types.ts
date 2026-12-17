@@ -163,6 +163,8 @@ export interface ApiPaydayPlan {
   period: ApiPeriod;
   spendableBeforeMinor: number | null;
   salaryAmountHomeMinor: number;
+  salaryOriginalAmountMinor?: number | null;
+  salaryOriginalCurrency?: string | null;
   billsReservedMinor: number;
   creditOwedMinor: number;
   setAsidesMinor: number;

@@ -427,6 +427,7 @@ export function OnboardingWizard({
                       </label>
                       <AmountInput
                         id={balId}
+                        currency={acc.currency}
                         value={acc.balanceInput}
                         aria-invalid={balErr ? "true" : "false"}
                         aria-describedby={balErr ? balErrId : undefined}
@@ -569,6 +570,7 @@ export function OnboardingWizard({
                 </label>
                 <AmountInput
                   id={`${idPrefix}-sal-amt`}
+                  currency={salaryCurrency}
                   required
                   value={salaryAmountInput}
                   aria-invalid={
@@ -703,6 +705,7 @@ export function OnboardingWizard({
                 </label>
                 <AmountInput
                   id={`${idPrefix}-min-save`}
+                  currency={homeCurrency}
                   value={minSavingInput}
                   aria-invalid={
                     fieldErrors[`${idPrefix}-min-save`] ? "true" : "false"
@@ -792,6 +795,7 @@ export function OnboardingWizard({
                       </label>
                       <AmountInput
                         id={`${idPrefix}-goal-amt`}
+                        currency={homeCurrency}
                         required
                         value={goalTargetInput}
                         aria-invalid={

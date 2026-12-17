@@ -48,8 +48,15 @@ describe("money domain utilities", () => {
     expect(parseDecimalToMinorUnits("abc", "USD")).toBeNull();
   });
 
-  it("detects when a decimal input exceeds MAX_AMOUNT_MINOR", () => {
-    // 10^13 minor units = 100,000,000,000.00 in 2-decimal currencies
+  it("detects when a decimal input exceeds MAX_AMOUNT_MINOR across exponents 0, 2, and 3", () => {
+    // Exponent 0 (JPY): MAX_AMOUNT_MINOR = 10,000,000,000,000 JPY
+    expect(getCurrencyFractionDigits("JPY", "en")).toBe(0);
+    expect(exceedsMaxAmount("100000000001", "JPY")).toBe(false);
+    expect(exceedsMaxAmount("10000000000000", "JPY")).toBe(false);
+    expect(exceedsMaxAmount("10000000000001", "JPY")).toBe(true);
+
+    // Exponent 2 (EGP / USD): MAX_AMOUNT_MINOR = 100,000,000,000.00
+    expect(getCurrencyFractionDigits("EGP", "en")).toBe(2);
     expect(exceedsMaxAmount("100000000000", "EGP")).toBe(false);
     expect(exceedsMaxAmount("100000000000.00", "EGP")).toBe(false);
     expect(exceedsMaxAmount("100000000000.01", "EGP")).toBe(true);
@@ -57,5 +64,12 @@ describe("money domain utilities", () => {
     expect(exceedsMaxAmount("99999999999999999999", "EGP")).toBe(true);
     expect(exceedsMaxAmount("", "EGP")).toBe(false);
     expect(exceedsMaxAmount("123.", "EGP")).toBe(false);
+
+    // Exponent 3 (KWD): MAX_AMOUNT_MINOR = 10,000,000,000.000 KWD
+    expect(getCurrencyFractionDigits("KWD", "en")).toBe(3);
+    expect(exceedsMaxAmount("10000000000", "KWD")).toBe(false);
+    expect(exceedsMaxAmount("10000000000.000", "KWD")).toBe(false);
+    expect(exceedsMaxAmount("10000000000.001", "KWD")).toBe(true);
+    expect(exceedsMaxAmount("10000000001", "KWD")).toBe(true);
   });
 });

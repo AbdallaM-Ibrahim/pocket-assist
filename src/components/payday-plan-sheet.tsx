@@ -13,6 +13,7 @@ import {
   minorUnitsToDecimalString,
   parseDecimalToMinorUnits,
 } from "@/domain/money";
+import { buildPaydayReceipt } from "@/domain/plan";
 import type { ApiPaydayPlan } from "@/lib/api-types";
 import { notifyDataChanged } from "@/lib/events";
 
@@ -65,6 +66,7 @@ function PaydayPlanForm({
 
   const digits = getCurrencyFractionDigits(homeCurrency);
   const [snapshot, setSnapshot] = useState<ApiPaydayPlan>(initialPlan);
+  const receipt = buildPaydayReceipt(snapshot);
   const [savingInput, setSavingInput] = useState(() =>
     minorUnitsToDecimalString(initialPlan.savingMinor, digits),
   );
@@ -189,17 +191,16 @@ function PaydayPlanForm({
         </div>
       ) : null}
 
-      {/* N2: Renders the exact server snapshot without client-side arithmetic */}
+      {/* Renders the exact stored snapshot through buildPaydayReceipt */}
       <dl className="divide-y divide-border rounded-xl border border-border bg-muted/20 px-4">
-        {snapshot.spendableBeforeMinor !== null &&
-        snapshot.spendableBeforeMinor !== undefined ? (
+        {receipt.spendableBeforeMinor !== null ? (
           <div className="flex items-center justify-between gap-4 py-3 text-sm">
             <dt className="text-muted-foreground">
               {t("paydaySpendableBefore")}
             </dt>
             <dd className="shrink-0 whitespace-nowrap font-medium">
               <Amount
-                minorUnits={snapshot.spendableBeforeMinor}
+                minorUnits={receipt.spendableBeforeMinor}
                 currency={homeCurrency}
               />
             </dd>
@@ -208,12 +209,24 @@ function PaydayPlanForm({
 
         <div className="flex items-center justify-between gap-4 py-3 text-sm">
           <dt className="text-muted-foreground">{t("paydaySalary")}</dt>
-          <dd className="shrink-0 whitespace-nowrap font-semibold">
-            +{" "}
-            <Amount
-              minorUnits={snapshot.salaryAmountHomeMinor}
-              currency={homeCurrency}
-            />
+          <dd className="shrink-0 whitespace-nowrap text-end font-semibold">
+            <div>
+              +{" "}
+              <Amount
+                minorUnits={receipt.salaryAmountHomeMinor}
+                currency={homeCurrency}
+              />
+            </div>
+            {receipt.salaryOriginalAmountMinor !== null &&
+            receipt.salaryOriginalCurrency &&
+            receipt.salaryOriginalCurrency !== homeCurrency ? (
+              <div className="text-xs font-normal text-muted-foreground">
+                <Amount
+                  minorUnits={receipt.salaryOriginalAmountMinor}
+                  currency={receipt.salaryOriginalCurrency}
+                />
+              </div>
+            ) : null}
           </dd>
         </div>
 
@@ -222,7 +235,7 @@ function PaydayPlanForm({
           <dd className="shrink-0 whitespace-nowrap font-medium">
             −{" "}
             <Amount
-              minorUnits={snapshot.billsReservedMinor}
+              minorUnits={receipt.billsReservedMinor}
               currency={homeCurrency}
             />
           </dd>
@@ -233,7 +246,7 @@ function PaydayPlanForm({
           <dd className="shrink-0 whitespace-nowrap font-medium">
             −{" "}
             <Amount
-              minorUnits={snapshot.creditOwedMinor}
+              minorUnits={receipt.creditOwedMinor}
               currency={homeCurrency}
             />
           </dd>
@@ -244,7 +257,7 @@ function PaydayPlanForm({
           <dd className="shrink-0 whitespace-nowrap font-medium">
             −{" "}
             <Amount
-              minorUnits={snapshot.setAsidesMinor}
+              minorUnits={receipt.setAsidesMinor}
               currency={homeCurrency}
             />
           </dd>
@@ -255,7 +268,7 @@ function PaydayPlanForm({
           <dd className="shrink-0 whitespace-nowrap font-medium">
             −{" "}
             <Amount
-              minorUnits={snapshot.savingMinor}
+              minorUnits={receipt.savingMinor}
               currency={homeCurrency}
             />
           </dd>
@@ -264,13 +277,13 @@ function PaydayPlanForm({
         <div className="flex items-center justify-between gap-4 py-3.5 text-base font-semibold">
           <dt>{t("paydaySafeToSpend")}</dt>
           <dd className="shrink-0 whitespace-nowrap">
-            {snapshot.safeToSpendAfterIncomplete ? (
+            {receipt.safeToSpendAfterIncomplete ? (
               <span className="text-muted-foreground">
                 {t("paydayIncompleteRemainder")}
               </span>
             ) : (
               <Amount
-                minorUnits={snapshot.safeToSpendAfterMinor}
+                minorUnits={receipt.safeToSpendAfterMinor}
                 currency={homeCurrency}
               />
             )}
@@ -278,11 +291,11 @@ function PaydayPlanForm({
         </div>
       </dl>
 
-      {snapshot.sweptMinor !== 0 ? (
+      {receipt.sweptMinor !== 0 ? (
         <p className="text-xs text-muted-foreground">
           {t.rich("paydaySweptNote", {
             amount: () => (
-              <Amount minorUnits={snapshot.sweptMinor} currency={homeCurrency} />
+              <Amount minorUnits={receipt.sweptMinor} currency={homeCurrency} />
             ),
           })}
         </p>
@@ -294,6 +307,7 @@ function PaydayPlanForm({
         </label>
         <AmountInput
           id={savingInputId}
+          currency={homeCurrency}
           value={savingInput}
           aria-invalid={error ? "true" : "false"}
           aria-describedby={error ? savingErrorId : undefined}

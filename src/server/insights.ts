@@ -46,6 +46,7 @@ import {
   period,
   potEntry,
   transaction,
+  user,
 } from "./db/schema";
 import { getRatesToHome } from "./rates";
 import { getOrCreateUserSettings } from "./users";
@@ -104,6 +105,7 @@ export async function getInsightsData(userId: string): Promise<InsightsData> {
   return db.transaction(
     async (tx) => {
       const [
+        userRows,
         accountsResult,
         txRows,
         catchUpRows,
@@ -112,6 +114,11 @@ export async function getInsightsData(userId: string): Promise<InsightsData> {
         potRows,
         goalRows,
       ] = await Promise.all([
+        tx
+          .select({ createdAt: user.createdAt })
+          .from(user)
+          .where(eq(user.id, userId))
+          .limit(1),
         listAccountsWithBalances(userId, homeCurrency, {
           includeArchived: true,
           timeZone: settings.timezone,
@@ -326,17 +333,9 @@ export async function getInsightsData(userId: string): Promise<InsightsData> {
 
       const streak = computeStreak({ activityDates, todayIso });
 
-      let earliestActivityDate: string | null = earliestHistoryDate;
-      for (const d of activityDates) {
-        if (!earliestActivityDate || d < earliestActivityDate) {
-          earliestActivityDate = d;
-        }
-      }
-      for (const a of accountSnapshots) {
-        if (a.createdOn && (!earliestActivityDate || a.createdOn < earliestActivityDate)) {
-          earliestActivityDate = a.createdOn;
-        }
-      }
+      const accountCreatedOn = userRows[0]
+        ? toLocalIsoDateInTimeZone(userRows[0].createdAt, settings.timezone)
+        : null;
 
       const weeklyRecap = computeWeeklyRecap({
         transactions: domainTxs,
@@ -349,7 +348,7 @@ export async function getInsightsData(userId: string): Promise<InsightsData> {
         untrackedCategoryId: untrackedCategory?.id ?? null,
         homeCurrency,
         hasActivityThisWeek: streak.hasActivityThisWeek,
-        earliestActivityDate,
+        accountCreatedOn,
       });
 
       const pendingGoalMilestone = goalProjection
@@ -411,6 +410,7 @@ export async function getHomeRetentionData(
   return db.transaction(
     async (tx) => {
       const [
+        userRows,
         accountRows,
         recapTxRows,
         txActivityDateRows,
@@ -420,6 +420,11 @@ export async function getHomeRetentionData(
         potRows,
         goalRows,
       ] = await Promise.all([
+        tx
+          .select({ createdAt: user.createdAt })
+          .from(user)
+          .where(eq(user.id, userId))
+          .limit(1),
         tx
           .select({
             id: financialAccount.id,
@@ -610,23 +615,9 @@ export async function getHomeRetentionData(
         hasCheckInToday: effectiveCheckInToday,
       });
 
-      let earliestActivityDate: string | null = null;
-      for (const d of activityDates) {
-        if (!earliestActivityDate || d < earliestActivityDate) {
-          earliestActivityDate = d;
-        }
-      }
-      for (const e of domainPotEntries) {
-        if (!earliestActivityDate || e.occurredOn < earliestActivityDate) {
-          earliestActivityDate = e.occurredOn;
-        }
-      }
-      for (const a of accountRows) {
-        const createdOn = toLocalIsoDateInTimeZone(a.createdAt, settings.timezone);
-        if (!earliestActivityDate || createdOn < earliestActivityDate) {
-          earliestActivityDate = createdOn;
-        }
-      }
+      const accountCreatedOn = userRows[0]
+        ? toLocalIsoDateInTimeZone(userRows[0].createdAt, settings.timezone)
+        : null;
 
       const weeklyRecap = computeWeeklyRecap({
         transactions: domainRecapTxs,
@@ -639,7 +630,7 @@ export async function getHomeRetentionData(
         untrackedCategoryId: untrackedCategory?.id ?? null,
         homeCurrency,
         hasActivityThisWeek: streak.hasActivityThisWeek,
-        earliestActivityDate,
+        accountCreatedOn,
       });
 
       const pendingGoalMilestone = goalProjection

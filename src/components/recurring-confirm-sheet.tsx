@@ -187,6 +187,8 @@ function ConfirmSheetForm({
         } | null;
         if (data?.code === "ITEM_INACTIVE") {
           setError(t("itemInactiveError"));
+        } else if (data?.code === "SALARY_CANNOT_BE_SKIPPED") {
+          setError(t("salaryCannotBeSkippedError"));
         } else if (data?.code === "PERIOD_START_BEFORE_CURRENT") {
           setError(t("periodStartBeforeCurrentError"));
         } else {
@@ -240,6 +242,8 @@ function ConfirmSheetForm({
         } | null;
         if (data?.code === "ITEM_INACTIVE") {
           setError(t("itemInactiveError"));
+        } else if (data?.code === "SALARY_CANNOT_BE_SKIPPED") {
+          setError(t("salaryCannotBeSkippedError"));
         } else if (data?.code === "PERIOD_START_BEFORE_CURRENT") {
           setError(t("periodStartBeforeCurrentError"));
         } else {
@@ -310,6 +314,7 @@ function ConfirmSheetForm({
           </label>
           <AmountInput
             id={`${idPrefix}-amount`}
+            currency={itemCurrency}
             required
             value={paired.baseInput}
             onChange={(e) => paired.setBaseValue(e.target.value)}
@@ -328,6 +333,7 @@ function ConfirmSheetForm({
               </label>
               <AmountInput
                 id={`${idPrefix}-base-amt`}
+                currency={itemCurrency}
                 required
                 value={paired.baseInput}
                 onChange={(e) => paired.setBaseValue(e.target.value)}
@@ -346,6 +352,7 @@ function ConfirmSheetForm({
               </label>
               <AmountInput
                 id={`${idPrefix}-acc-amt`}
+                currency={selectedAccount?.currency ?? homeCurrency}
                 required
                 value={paired.counterInput}
                 onChange={(e) => paired.setCounterValue(e.target.value)}
@@ -428,18 +435,22 @@ function ConfirmSheetForm({
       ) : null}
 
       <div className="flex items-center justify-between gap-2 pt-2">
-        <Button
-          type="button"
-          variant="ghost"
-          disabled={submitting || skipping}
-          aria-label={t("skipActionFor", {
-            title: item.title,
-            date: item.date,
-          })}
-          onClick={() => void handleSkip()}
-        >
-          {skipping ? t("skipping") : t("skipButton")}
-        </Button>
+        {!item.startsPeriod ? (
+          <Button
+            type="button"
+            variant="ghost"
+            disabled={submitting || skipping}
+            aria-label={t("skipActionFor", {
+              title: item.title,
+              date: item.date,
+            })}
+            onClick={() => void handleSkip()}
+          >
+            {skipping ? t("skipping") : t("skipButton")}
+          </Button>
+        ) : (
+          <span />
+        )}
 
         <div className="flex gap-2">
           <Button type="button" variant="outline" onClick={onClose}>
@@ -494,6 +505,8 @@ export function RecurringSkipDialog({
         } | null;
         if (data?.code === "ITEM_INACTIVE") {
           setError(t("itemInactiveError"));
+        } else if (data?.code === "SALARY_CANNOT_BE_SKIPPED") {
+          setError(t("salaryCannotBeSkippedError"));
         } else if (data?.code === "PERIOD_START_BEFORE_CURRENT") {
           setError(t("periodStartBeforeCurrentError"));
         } else {

@@ -145,6 +145,7 @@ export type WeeklyRecapInsight =
 export type WeeklyRecapComparison =
   | "comparable"
   | "no_same_days_spend"
+  | "unavailable"
   | "none";
 
 export interface WeeklyRecapSummary {
@@ -299,7 +300,7 @@ export function computeCategorySpending(params: {
   // E5: When the current period is younger than 7 days, show the last 30 days instead.
   const currentPeriodAgeDays =
     diffCalendarDays(builtWindows.current.from, params.todayIso) + 1;
-  const { current, previous } =
+  const effectiveWindows =
     !builtWindows.current.isFallback30Days && currentPeriodAgeDays < 7
       ? buildPeriodWindows({
           periods: [],
@@ -307,6 +308,9 @@ export function computeCategorySpending(params: {
           earliestHistoryDate: params.earliestHistoryDate,
         })
       : builtWindows;
+  const current = effectiveWindows.current;
+  // Withhold previous-window comparisons while the 30-day fallback is active.
+  const previous = current.isFallback30Days ? [] : effectiveWindows.previous;
 
   const UNTRACKED_KEY = "__untracked__";
   const resolveBucket = (tx: InsightsTransactionInput) => {
@@ -971,7 +975,8 @@ export function computeWeeklyRecap(params: {
   untrackedCategoryId: string | null;
   homeCurrency?: string;
   hasActivityThisWeek?: boolean;
-  earliestActivityDate?: string | null;
+  /** User's sign-in account creation date (local YYYY-MM-DD in user's timezone). */
+  accountCreatedOn?: string | null;
 }): WeeklyRecapSummary {
   const homeCurrency = params.homeCurrency ?? "EGP";
   const bounds = getIsoWeekBounds(params.todayIso);
@@ -989,7 +994,8 @@ export function computeWeeklyRecap(params: {
   let normalPrevOtherDaysBig = BigInt(0);
   let untrackedPrevOtherDaysRawBig = BigInt(0);
   let hasAnyTxThisWeek = false;
-  let incomplete = false;
+  let thisWeekIncomplete = false;
+  let prevWeekSameDaysIncomplete = false;
   const missingPairs = new Set<string>();
 
   const thisWeekByCat = new Map<string, { name: string; amount: bigint }>();
@@ -1010,8 +1016,11 @@ export function computeWeeklyRecap(params: {
     if (!inThisWeek && !inPrevWeekSameDays && !inPrevWeekOtherDays) continue;
 
     if (tx.amountHomeMinor === null) {
-      if (inThisWeek || inPrevWeekSameDays) {
-        incomplete = true;
+      if (inThisWeek) {
+        thisWeekIncomplete = true;
+        missingPairs.add(`${tx.currency}->${homeCurrency}`);
+      } else if (inPrevWeekSameDays) {
+        prevWeekSameDaysIncomplete = true;
         missingPairs.add(`${tx.currency}->${homeCurrency}`);
       }
       continue;
@@ -1094,15 +1103,20 @@ export function computeWeeklyRecap(params: {
     "Previous weekly spend",
   );
 
-  // E4: Only compare against last week when the account existed by the end of last week;
+  const incomplete = thisWeekIncomplete || prevWeekSameDaysIncomplete;
+
+  // Compare against last week only when the sign-in account existed by the end of last week;
+  // when a missing exchange rate affects last week's same-days spending, mark comparison unavailable;
   // when last week had no spend on the same weekdays but had spend on other days, distinguish it.
   let previousWeekComparison: WeeklyRecapComparison = "comparable";
   if (
-    params.earliestActivityDate !== undefined &&
-    (params.earliestActivityDate === null ||
-      params.earliestActivityDate > previousWeekFullEnd)
+    params.accountCreatedOn !== undefined &&
+    (params.accountCreatedOn === null ||
+      params.accountCreatedOn > previousWeekFullEnd)
   ) {
     previousWeekComparison = "none";
+  } else if (prevWeekSameDaysIncomplete) {
+    previousWeekComparison = "unavailable";
   } else if (
     spentPreviousWeekMinor === 0 &&
     spentPrevOtherDaysBig > BigInt(0)

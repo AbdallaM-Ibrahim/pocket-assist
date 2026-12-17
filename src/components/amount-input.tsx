@@ -8,19 +8,19 @@ import { cn } from "@/lib/utils";
 import { useHideAmounts } from "./hide-amounts-provider";
 
 interface AmountInputProps extends ComponentProps<typeof Input> {
-  currency?: string;
+  currency: string;
 }
 
 /**
  * Amount text input that:
  * - Conceals its value when the user's Hide Amounts privacy toggle is enabled,
  *   revealing it while focused (C11).
- * - Stops accepting input beyond MAX_AMOUNT_MINOR, keeps what was typed, and
- *   shows an inline limit message when hit (E11).
+ * - Stops accepting input beyond MAX_AMOUNT_MINOR for `currency`, keeps what
+ *   was typed, and shows an inline limit message when hit.
  */
 export function AmountInput({
   className,
-  currency = "EGP",
+  currency,
   onChange,
   "aria-describedby": ariaDescribedBy,
   "aria-invalid": ariaInvalid,
@@ -28,17 +28,18 @@ export function AmountInput({
 }: AmountInputProps) {
   const { hideAmounts } = useHideAmounts();
   const tCommon = useTranslations("common");
-  const [limitHit, setLimitHit] = useState(false);
+  const [limitHitCurrency, setLimitHitCurrency] = useState<string | null>(null);
+  const limitHit = limitHitCurrency === currency;
   const limitErrorId = useId();
 
   function handleChange(event: ChangeEvent<HTMLInputElement>) {
     const nextValue = event.target.value;
     if (exceedsMaxAmount(nextValue, currency)) {
-      setLimitHit(true);
+      setLimitHitCurrency(currency);
       return;
     }
-    if (limitHit) {
-      setLimitHit(false);
+    if (limitHitCurrency !== null) {
+      setLimitHitCurrency(null);
     }
     onChange?.(event);
   }

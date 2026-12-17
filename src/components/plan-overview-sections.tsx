@@ -339,6 +339,7 @@ export function PlanOverviewSections({
             </label>
             <AmountInput
               id={`${idPrefix}-afford`}
+              currency={currency}
               value={affordInput}
               onChange={(e) => setAffordInput(e.target.value)}
               placeholder="0.00"
@@ -427,15 +428,20 @@ export function PlanOverviewSections({
                 </div>
                 <div className="flex items-center justify-between gap-3 py-1.5">
                   <dt className="min-w-0 text-muted-foreground">
-                    {t.rich("affordLineUsualSpend", {
-                      daily: () => (
-                        <Amount
-                          minorUnits={affordResult.dailySpendUsedMinor}
-                          currency={currency}
-                        />
-                      ),
-                      days: affordResult.daysLeft,
-                    })}
+                    {t.rich(
+                      affordResult.usedDailyAllowanceFallback
+                        ? "affordLineDailyAllowance"
+                        : "affordLineUsualSpend",
+                      {
+                        daily: () => (
+                          <Amount
+                            minorUnits={affordResult.dailySpendUsedMinor}
+                            currency={currency}
+                          />
+                        ),
+                        days: affordResult.daysLeft,
+                      },
+                    )}
                   </dt>
                   <dd className="shrink-0 font-medium text-foreground">
                     −{" "}
@@ -691,6 +697,7 @@ export function PlanOverviewSections({
               </label>
               <AmountInput
                 id={`${idPrefix}-floor`}
+                currency={currency}
                 value={floorInput}
                 onChange={(e) => setFloorInput(e.target.value)}
                 className="min-h-11 max-w-xs text-base"
@@ -740,6 +747,7 @@ export function PlanOverviewSections({
             </label>
             <AmountInput
               id={`${idPrefix}-pot-amt`}
+              currency={currency}
               required
               value={potAmountInput}
               onChange={(e) => setPotAmountInput(e.target.value)}
@@ -827,6 +835,7 @@ export function PlanOverviewSections({
             </label>
             <AmountInput
               id={`${idPrefix}-goal-amt`}
+              currency={currency}
               required
               value={goalTargetInput}
               onChange={(e) => setGoalTargetInput(e.target.value)}
