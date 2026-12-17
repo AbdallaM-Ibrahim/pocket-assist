@@ -1,5 +1,10 @@
-import { and, asc, desc, eq, isNull } from "drizzle-orm";
-import { getTodayInTimeZone } from "@/domain/dates";
+import { and, asc, desc, eq, gte, isNull, lte, sql } from "drizzle-orm";
+import {
+  addCalendarDays,
+  getIsoWeekBounds,
+  getTodayInTimeZone,
+  toLocalIsoDateInTimeZone,
+} from "@/domain/dates";
 import {
   convertMinorUnits,
   resolveEffectiveRate,
@@ -12,6 +17,7 @@ import {
   computeStreak,
   computeWeeklyRecap,
   GOAL_MILESTONES,
+  selectPendingGoalMilestone,
   selectPendingMilestone,
   STREAK_MILESTONES,
   type CategorySpendingSummary,
@@ -32,6 +38,7 @@ import { listCategories } from "./categories";
 import { db } from "./db";
 import {
   catchUp,
+  financialAccount,
   goal,
   period,
   potEntry,
@@ -232,6 +239,7 @@ export async function getInsightsData(userId: string): Promise<InsightsData> {
           currency: a.currency,
           balanceMinor: a.balanceMinor,
           customRateToHome: a.customRateToHome,
+          createdOn: toLocalIsoDateInTimeZone(a.createdAt, settings.timezone),
         }));
 
       const earliestTxDate = txRows[0]?.occurredOn ?? null;
@@ -249,6 +257,7 @@ export async function getInsightsData(userId: string): Promise<InsightsData> {
         earliestHistoryDate,
         untrackedCategoryId: untrackedCategory?.id ?? null,
         untrackedLabel: untrackedCategory?.name ?? "Untracked",
+        homeCurrency,
       });
 
       const savingsRate = computeSavingsRateByPeriod({
@@ -256,6 +265,7 @@ export async function getInsightsData(userId: string): Promise<InsightsData> {
         transactions: domainTxs,
         potEntries: domainPotEntries,
         todayIso,
+        homeCurrency,
       });
 
       const netWorth = computeNetWorthHistory({
@@ -302,15 +312,18 @@ export async function getInsightsData(userId: string): Promise<InsightsData> {
         potEntries: domainPotEntries,
         todayIso,
         dismissedRecapWeek: settings.dismissedRecapWeek,
-        goalRemainingMinor: goalProjection?.remainingMinor ?? null,
+        goalTargetMinor: goalProjection?.targetAmountMinor ?? null,
+        goalProgressMinor: goalProjection?.progressMinor ?? null,
         averageMonthlyPotGrowthMinor,
         untrackedCategoryId: untrackedCategory?.id ?? null,
+        homeCurrency,
+        hasActivityThisWeek: streak.hasActivityThisWeek,
       });
 
       const pendingGoalMilestone = goalProjection
-        ? selectPendingMilestone({
-            value: goalProjection.progressPercent,
-            thresholds: GOAL_MILESTONES,
+        ? selectPendingGoalMilestone({
+            progressMinor: goalProjection.progressMinor,
+            targetAmountMinor: goalProjection.targetAmountMinor,
             lastCelebrated: settings.lastCelebratedGoalMilestone,
           })
         : null;
@@ -333,6 +346,235 @@ export async function getInsightsData(userId: string): Promise<InsightsData> {
               averageMonthlyPotGrowthMinor,
             }
           : null,
+        weeklyRecap,
+        streak,
+        celebrations: {
+          pendingGoalMilestone,
+          pendingStreakMilestone,
+          lastCelebratedGoalMilestone: settings.lastCelebratedGoalMilestone,
+          lastCelebratedStreakMilestone: settings.lastCelebratedStreakMilestone,
+        },
+      };
+    },
+    { isolationLevel: "repeatable read", accessMode: "read only" },
+  );
+}
+
+/**
+ * N12: Bounded retention query for Home (weekly recap, streak, pending milestones)
+ * without computing full category spending, savings rate, or net worth history.
+ */
+export async function getHomeRetentionData(
+  userId: string,
+): Promise<HomeRetentionData> {
+  const settings = await getOrCreateUserSettings(userId);
+  const homeCurrency = settings.homeCurrency;
+  const todayIso = getTodayInTimeZone(settings.timezone);
+  const bounds = getIsoWeekBounds(todayIso);
+  const recapFromIso = addCalendarDays(bounds.mondayIso, -7);
+
+  const categories = await listCategories(userId);
+
+  return db.transaction(
+    async (tx) => {
+      const [
+        accountRows,
+        recapTxRows,
+        txActivityDateRows,
+        catchUpDateRows,
+        periodCountRows,
+        potRows,
+        goalRows,
+      ] = await Promise.all([
+        tx
+          .select({
+            id: financialAccount.id,
+            type: financialAccount.type,
+            currency: financialAccount.currency,
+            customRateToHome: financialAccount.customRateToHome,
+          })
+          .from(financialAccount)
+          .where(eq(financialAccount.userId, userId)),
+        tx
+          .select({
+            id: transaction.id,
+            accountId: transaction.accountId,
+            type: transaction.type,
+            amountMinor: transaction.amountMinor,
+            currency: transaction.currency,
+            categoryId: transaction.categoryId,
+            occurredOn: transaction.occurredOn,
+            destinationAccountId: transaction.destinationAccountId,
+            destinationAmountMinor: transaction.destinationAmountMinor,
+          })
+          .from(transaction)
+          .where(
+            and(
+              eq(transaction.userId, userId),
+              isNull(transaction.deletedAt),
+              gte(transaction.occurredOn, recapFromIso),
+              lte(transaction.occurredOn, todayIso),
+            ),
+          ),
+        tx
+          .selectDistinct({ occurredOn: transaction.occurredOn })
+          .from(transaction)
+          .where(
+            and(
+              eq(transaction.userId, userId),
+              isNull(transaction.deletedAt),
+              lte(transaction.occurredOn, todayIso),
+            ),
+          ),
+        tx
+          .selectDistinct({ occurredOn: catchUp.occurredOn })
+          .from(catchUp)
+          .where(
+            and(
+              eq(catchUp.userId, userId),
+              lte(catchUp.occurredOn, todayIso),
+            ),
+          ),
+        tx
+          .select({ count: sql<number>`count(*)::int` })
+          .from(period)
+          .where(eq(period.userId, userId)),
+        tx
+          .select({
+            id: potEntry.id,
+            kind: potEntry.kind,
+            amountMinor: potEntry.amountMinor,
+            occurredOn: potEntry.occurredOn,
+            periodId: potEntry.periodId,
+          })
+          .from(potEntry)
+          .where(eq(potEntry.userId, userId)),
+        tx.select().from(goal).where(eq(goal.userId, userId)).limit(1),
+      ]);
+
+      const foreignCurrencies = new Set<string>();
+      for (const row of recapTxRows) {
+        if (row.currency !== homeCurrency) foreignCurrencies.add(row.currency);
+      }
+
+      const ratesMap = await getRatesToHome(
+        homeCurrency,
+        Array.from(foreignCurrencies),
+        { conn: tx, cacheOnly: true },
+      );
+
+      const accountById = new Map(accountRows.map((a) => [a.id, a]));
+      const categoryById = new Map(categories.map((c) => [c.id, c]));
+      const untrackedCategory =
+        categories.find((c) => c.isSystem && c.kind === "expense") ?? null;
+
+      const domainRecapTxs: InsightsTransactionInput[] = recapTxRows.map(
+        (row) => {
+          const acc = accountById.get(row.accountId);
+          const cat = row.categoryId
+            ? (categoryById.get(row.categoryId) ?? null)
+            : null;
+
+          let amountHomeMinor: number | null = null;
+          if (row.currency === homeCurrency) {
+            amountHomeMinor = row.amountMinor;
+          } else {
+            const effectiveRate = resolveEffectiveRate({
+              currency: row.currency,
+              homeCurrency,
+              customRateToHome: acc?.customRateToHome ?? null,
+              dailyRate: ratesMap.get(row.currency) ?? null,
+            });
+            if (effectiveRate) {
+              amountHomeMinor = convertMinorUnits(
+                row.amountMinor,
+                row.currency,
+                homeCurrency,
+                effectiveRate.rate,
+              );
+            }
+          }
+
+          return {
+            id: row.id,
+            accountId: row.accountId,
+            accountType: acc?.type ?? "debit",
+            type: row.type,
+            amountMinor: row.amountMinor,
+            currency: row.currency,
+            amountHomeMinor,
+            categoryId: row.categoryId,
+            categoryName: cat?.name ?? null,
+            categoryIsSystem: cat?.isSystem ?? false,
+            occurredOn: row.occurredOn,
+            destinationAccountId: row.destinationAccountId,
+            destinationAmountMinor: row.destinationAmountMinor,
+          };
+        },
+      );
+
+      const domainPotEntries: InsightsPotEntryInput[] = potRows.map((e) => ({
+        id: e.id,
+        kind: e.kind,
+        amountMinor: e.amountMinor,
+        occurredOn: e.occurredOn,
+        periodId: e.periodId,
+      }));
+
+      const goalRow = goalRows[0] ?? null;
+      const periodCount = periodCountRows[0]?.count ?? 0;
+      const { averageMonthlyPotGrowthMinor, goalProjection } =
+        computePotAndGoalMetrics({
+          entries: domainPotEntries.map((e) => ({
+            kind: e.kind,
+            amountMinor: e.amountMinor,
+          })),
+          periodCount,
+          minimumMonthlySavingMinor: settings.minimumMonthlySavingMinor,
+          goal: goalRow
+            ? {
+                name: goalRow.name,
+                targetAmountMinor: goalRow.targetAmountMinor,
+                targetDate: goalRow.targetDate,
+              }
+            : null,
+          todayIso,
+        });
+
+      const activityDates: string[] = [];
+      for (const r of txActivityDateRows) activityDates.push(r.occurredOn);
+      for (const r of catchUpDateRows) activityDates.push(r.occurredOn);
+
+      const streak = computeStreak({ activityDates, todayIso });
+
+      const weeklyRecap = computeWeeklyRecap({
+        transactions: domainRecapTxs,
+        potEntries: domainPotEntries,
+        todayIso,
+        dismissedRecapWeek: settings.dismissedRecapWeek,
+        goalTargetMinor: goalProjection?.targetAmountMinor ?? null,
+        goalProgressMinor: goalProjection?.progressMinor ?? null,
+        averageMonthlyPotGrowthMinor,
+        untrackedCategoryId: untrackedCategory?.id ?? null,
+        homeCurrency,
+        hasActivityThisWeek: streak.hasActivityThisWeek,
+      });
+
+      const pendingGoalMilestone = goalProjection
+        ? selectPendingGoalMilestone({
+            progressMinor: goalProjection.progressMinor,
+            targetAmountMinor: goalProjection.targetAmountMinor,
+            lastCelebrated: settings.lastCelebratedGoalMilestone,
+          })
+        : null;
+
+      const pendingStreakMilestone = selectPendingMilestone({
+        value: streak.currentWeeks,
+        thresholds: STREAK_MILESTONES,
+        lastCelebrated: settings.lastCelebratedStreakMilestone,
+      });
+
+      return {
         weeklyRecap,
         streak,
         celebrations: {

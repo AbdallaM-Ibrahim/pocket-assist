@@ -43,6 +43,13 @@
       "when": 1797501232204,
       "tag": "0005_previous_blazing_skull",
       "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "7",
+      "when": 1797502693648,
+      "tag": "0006_amusing_grandmaster",
+      "breakpoints": true
     }
   ]
 }

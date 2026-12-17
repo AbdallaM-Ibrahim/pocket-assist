@@ -1,7 +1,7 @@
 import { redirect } from "next/navigation";
 import { HomeDashboard } from "@/components/home-dashboard";
 import { getSessionUser } from "@/server/api-auth";
-import { getInsightsData } from "@/server/insights";
+import { getHomeRetentionData } from "@/server/insights";
 import { getPlanPageData } from "@/server/plan";
 
 export default async function HomePage() {
@@ -10,11 +10,10 @@ export default async function HomePage() {
     redirect("/sign-in");
   }
 
-  // N8: Load settings, accounts, recurring, upcoming, rates, and plan once in a
-  // single REPEATABLE READ read-only transaction.
-  const [data, insights] = await Promise.all([
+  // N8 + N12: Load plan data and bounded home retention data only.
+  const [data, retention] = await Promise.all([
     getPlanPageData(user.id),
-    getInsightsData(user.id),
+    getHomeRetentionData(user.id),
   ]);
 
   // I3: Redirect to onboarding only if onboarding is not completed and user has no accounts.
@@ -28,9 +27,9 @@ export default async function HomePage() {
       initialUpcoming={data.upcomingItems}
       accounts={data.activeAccountOptions}
       rates={data.rates}
-      initialWeeklyRecap={insights.weeklyRecap}
-      initialStreak={insights.streak}
-      initialCelebrations={insights.celebrations}
+      initialWeeklyRecap={retention.weeklyRecap}
+      initialStreak={retention.streak}
+      initialCelebrations={retention.celebrations}
     />
   );
 }

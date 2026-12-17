@@ -296,7 +296,32 @@ export function getIsoWeekKey(isoDate: string): string {
 }
 
 export function isValidIsoWeekKey(value: string): boolean {
-  return /^\d{4}-W(?:0[1-9]|[1-4]\d|5[0-3])$/.test(value);
+  const match = /^(\d{4})-W(\d{2})$/.exec(value);
+  if (!match) {
+    return false;
+  }
+  const isoYear = Number(match[1]);
+  const isoWeek = Number(match[2]);
+  if (isoYear < 1900 || isoYear > 9999 || isoWeek < 1 || isoWeek > 53) {
+    return false;
+  }
+  // December 28 is always in the final ISO week of its ISO year (52 or 53).
+  const lastWeekOfYear = getIsoWeekBounds(
+    `${String(isoYear).padStart(4, "0")}-12-28`,
+  ).isoWeek;
+  return isoWeek <= lastWeekOfYear;
+}
+
+export function isCurrentOrPreviousIsoWeek(
+  weekKey: string,
+  todayIso: string,
+): boolean {
+  if (!isValidIsoWeekKey(weekKey) || !isValidIsoDate(todayIso)) {
+    return false;
+  }
+  const currentWeekKey = getIsoWeekBounds(todayIso).weekKey;
+  const previousWeekKey = getIsoWeekBounds(addCalendarDays(todayIso, -7)).weekKey;
+  return weekKey === currentWeekKey || weekKey === previousWeekKey;
 }
 
 /**

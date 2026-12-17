@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   classifyReplayOutcome,
   replayQueueEntries,
+  replayQueuePerEntry,
   type QueuedTransactionEntry,
   type ReplaySendOutcome,
 } from "./offline-queue";
@@ -55,10 +56,21 @@ describe("classifyReplayOutcome", () => {
       status: 400,
       errorMessage: "Archived account",
     });
+    expect(classifyReplayOutcome({ kind: "http", status: 404 })).toMatchObject({
+      action: "mark_attention",
+      stopQueue: false,
+      status: 404,
+      errorMessage: null,
+    });
     expect(classifyReplayOutcome({ kind: "http", status: 409 })).toMatchObject({
       action: "mark_attention",
       stopQueue: false,
       status: 409,
+    });
+    expect(classifyReplayOutcome({ kind: "http", status: 429 })).toMatchObject({
+      action: "keep_pending",
+      stopQueue: true,
+      reason: "transient",
     });
     expect(classifyReplayOutcome({ kind: "http", status: 401 })).toMatchObject({
       action: "keep_pending",
@@ -139,5 +151,116 @@ describe("replayQueueEntries", () => {
     expect(result.stoppedReason).toBe("auth_required");
     expect(result.remainingEntries.map((e) => e.id)).toEqual(["e1", "e2"]);
     expect(result.remainingEntries[0].status).toBe("pending");
+  });
+});
+
+describe("replayQueuePerEntry (O2, O3)", () => {
+  it("replays an entry added while another entry is in flight without losing it", async () => {
+    const store = new Map<string, QueuedTransactionEntry>();
+    const put = (e: QueuedTransactionEntry) => store.set(`${e.userId}:${e.id}`, e);
+    put(makeEntry({ id: "e1", createdAt: "2026-03-15T10:00:00.000Z", seq: 1 }));
+
+    const sent: string[] = [];
+    const result = await replayQueuePerEntry({
+      userId: "user-1",
+      listEntries: async () => Array.from(store.values()),
+      sendEntry: async (entry) => {
+        sent.push(entry.id);
+        if (entry.id === "e1") {
+          // Concurrent enqueue while e1 is in flight!
+          put(makeEntry({ id: "e2", createdAt: "2026-03-15T10:00:00.000Z", seq: 2 }));
+        }
+        return { kind: "http", status: 201 };
+      },
+      deleteEntry: async (userId, id) => {
+        store.delete(`${userId}:${id}`);
+      },
+      markAttentionIfPresent: async (userId, id, errorMessage, status) => {
+        const key = `${userId}:${id}`;
+        const existing = store.get(key);
+        if (!existing) return false;
+        store.set(key, { ...existing, status: "needs_attention", lastError: errorMessage, lastStatus: status });
+        return true;
+      },
+    });
+
+    expect(sent).toEqual(["e1", "e2"]);
+    expect(result.syncedIds).toEqual(["e1", "e2"]);
+    expect(store.size).toBe(0);
+  });
+
+  it("never resurrects an entry discarded while in flight", async () => {
+    const store = new Map<string, QueuedTransactionEntry>();
+    const put = (e: QueuedTransactionEntry) => store.set(`${e.userId}:${e.id}`, e);
+    put(makeEntry({ id: "e1", createdAt: "2026-03-15T10:00:00.000Z", seq: 1 }));
+    put(makeEntry({ id: "e2", createdAt: "2026-03-15T10:01:00.000Z", seq: 2 }));
+
+    const result = await replayQueuePerEntry({
+      userId: "user-1",
+      listEntries: async () => Array.from(store.values()),
+      sendEntry: async (entry) => {
+        if (entry.id === "e1") {
+          // User discards e1 while request is in flight, and server returns 400.
+          store.delete("user-1:e1");
+          return { kind: "http", status: 400, errorMessage: "Bad account" };
+        }
+        return { kind: "http", status: 201 };
+      },
+      deleteEntry: async (userId, id) => {
+        store.delete(`${userId}:${id}`);
+      },
+      markAttentionIfPresent: async (userId, id, errorMessage, status) => {
+        const key = `${userId}:${id}`;
+        const existing = store.get(key);
+        if (!existing) return false;
+        store.set(key, { ...existing, status: "needs_attention", lastError: errorMessage, lastStatus: status });
+        return true;
+      },
+    });
+
+    expect(result.attentionIds).toEqual([]);
+    expect(result.syncedIds).toEqual(["e2"]);
+    expect(store.has("user-1:e1")).toBe(false);
+    expect(store.size).toBe(0);
+  });
+
+  it("marks 404 entry as needs_attention and continues to the next entry", async () => {
+    const store = new Map<string, QueuedTransactionEntry>();
+    const put = (e: QueuedTransactionEntry) => store.set(`${e.userId}:${e.id}`, e);
+    put(makeEntry({ id: "e1", createdAt: "2026-03-15T10:00:00.000Z", seq: 1 }));
+    put(makeEntry({ id: "e2", createdAt: "2026-03-15T10:01:00.000Z", seq: 2 }));
+
+    const sent: string[] = [];
+    const result = await replayQueuePerEntry({
+      userId: "user-1",
+      listEntries: async () => Array.from(store.values()),
+      sendEntry: async (entry) => {
+        sent.push(entry.id);
+        if (entry.id === "e1") {
+          return { kind: "http", status: 404, errorMessage: "Category not found" };
+        }
+        return { kind: "http", status: 201 };
+      },
+      deleteEntry: async (userId, id) => {
+        store.delete(`${userId}:${id}`);
+      },
+      markAttentionIfPresent: async (userId, id, errorMessage, status) => {
+        const key = `${userId}:${id}`;
+        const existing = store.get(key);
+        if (!existing) return false;
+        store.set(key, { ...existing, status: "needs_attention", lastError: errorMessage, lastStatus: status });
+        return true;
+      },
+    });
+
+    expect(sent).toEqual(["e1", "e2"]);
+    expect(result.attentionIds).toEqual(["e1"]);
+    expect(result.syncedIds).toEqual(["e2"]);
+    expect(store.get("user-1:e1")).toMatchObject({
+      status: "needs_attention",
+      lastStatus: 404,
+      lastError: "Category not found",
+    });
+    expect(store.has("user-1:e2")).toBe(false);
   });
 });

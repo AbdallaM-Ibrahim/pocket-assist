@@ -50,6 +50,7 @@ interface ActivityListProps {
   homeCurrency: string;
   todayIso: string;
   initialCategoryId?: string;
+  initialUntracked?: boolean;
   initialFrom?: string;
   initialTo?: string;
 }
@@ -75,6 +76,7 @@ export function ActivityList({
   homeCurrency,
   todayIso,
   initialCategoryId = "",
+  initialUntracked = false,
   initialFrom = "",
   initialTo = "",
 }: ActivityListProps) {
@@ -96,6 +98,8 @@ export function ActivityList({
   const [typeFilter, setTypeFilter] = useState<string>("");
   const [categoryFilter, setCategoryFilter] =
     useState<string>(initialCategoryId);
+  const [untrackedFilter, setUntrackedFilter] =
+    useState<boolean>(initialUntracked);
   const [fromFilter, setFromFilter] = useState<string>(initialFrom);
   const [toFilter, setToFilter] = useState<string>(initialTo);
   const [loading, setLoading] = useState(false);
@@ -110,6 +114,7 @@ export function ActivityList({
       account: string;
       type: string;
       categoryId?: string;
+      untracked?: boolean;
       from?: string;
       to?: string;
       cursor?: string | null;
@@ -131,7 +136,11 @@ export function ActivityList({
         const params = new URLSearchParams();
         if (opts.account) params.set("accountId", opts.account);
         if (opts.type) params.set("type", opts.type);
-        if (opts.categoryId) params.set("categoryId", opts.categoryId);
+        if (opts.untracked) {
+          params.set("untracked", "1");
+        } else if (opts.categoryId) {
+          params.set("categoryId", opts.categoryId);
+        }
         if (opts.from) params.set("from", opts.from);
         if (opts.to) params.set("to", opts.to);
         if (opts.cursor) params.set("cursor", opts.cursor);
@@ -179,6 +188,7 @@ export function ActivityList({
         account: accountFilter,
         type: typeFilter,
         categoryId: categoryFilter,
+        untracked: untrackedFilter,
         from: fromFilter,
         to: toFilter,
         cursor: null,
@@ -189,7 +199,15 @@ export function ActivityList({
     return () => {
       window.removeEventListener(DATA_CHANGED_EVENT, handler);
     };
-  }, [fetchList, accountFilter, typeFilter, categoryFilter, fromFilter, toFilter]);
+  }, [
+    fetchList,
+    accountFilter,
+    typeFilter,
+    categoryFilter,
+    untrackedFilter,
+    fromFilter,
+    toFilter,
+  ]);
 
   useEffect(() => {
     return () => {
@@ -204,6 +222,7 @@ export function ActivityList({
       account: nextAccount,
       type: nextType,
       categoryId: categoryFilter,
+      untracked: untrackedFilter,
       from: fromFilter,
       to: toFilter,
       cursor: null,
@@ -213,6 +232,7 @@ export function ActivityList({
 
   const handleClearExtraFilters = () => {
     setCategoryFilter("");
+    setUntrackedFilter(false);
     setFromFilter("");
     setToFilter("");
     router.replace("/activity");
@@ -220,6 +240,7 @@ export function ActivityList({
       account: accountFilter,
       type: typeFilter,
       categoryId: "",
+      untracked: false,
       from: "",
       to: "",
       cursor: null,
@@ -277,10 +298,14 @@ export function ActivityList({
   return (
     <div className="space-y-6">
       <search aria-label={t("filtersLabel")} className="space-y-3">
-        {categoryFilter || fromFilter || toFilter ? (
+        {categoryFilter || untrackedFilter || fromFilter || toFilter ? (
           <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-muted/40 px-3 py-2 text-xs">
             <div className="flex flex-wrap items-center gap-2 text-foreground">
-              {activeCategoryName ? (
+              {untrackedFilter ? (
+                <span className="font-medium">
+                  {t("activeFilterUntracked")}
+                </span>
+              ) : activeCategoryName ? (
                 <span className="font-medium">
                   {t("activeFilterCategory", { name: activeCategoryName })}
                 </span>
@@ -470,6 +495,7 @@ export function ActivityList({
                     account: accountFilter,
                     type: typeFilter,
                     categoryId: categoryFilter,
+                    untracked: untrackedFilter,
                     from: fromFilter,
                     to: toFilter,
                     cursor: nextCursor,
@@ -704,6 +730,14 @@ function EditTransactionForm({
         const data = (await res.json().catch(() => null)) as {
           code?: string;
         } | null;
+        if (data?.code === "SALARY_TRANSACTION_DATE_LOCKED") {
+          setEditError(t("errorEditSalaryTxDate"));
+          return;
+        }
+        if (data?.code === "SALARY_TRANSACTION_TYPE_LOCKED") {
+          setEditError(t("errorEditSalaryTxType"));
+          return;
+        }
         if (data?.code === "ARCHIVED_CREDIT_OWES_MONEY") {
           setEditError(t("errorArchivedCreditOwes"));
           return;
@@ -739,6 +773,14 @@ function EditTransactionForm({
         } | null;
         if (data?.code === "SALARY_TRANSACTION_LOCKED") {
           setEditError(t("errorDeleteSalaryTx"));
+          return;
+        }
+        if (data?.code === "SALARY_TRANSACTION_DATE_LOCKED") {
+          setEditError(t("errorEditSalaryTxDate"));
+          return;
+        }
+        if (data?.code === "SALARY_TRANSACTION_TYPE_LOCKED") {
+          setEditError(t("errorEditSalaryTxType"));
           return;
         }
         if (data?.code === "ARCHIVED_CREDIT_OWES_MONEY") {

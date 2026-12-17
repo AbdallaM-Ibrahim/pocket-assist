@@ -18,6 +18,7 @@ import { useOfflineQueue } from "@/components/offline-provider";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { ModalDialog } from "@/components/ui/modal-dialog";
+import { DEFAULT_TIMEZONE, getTodayInTimeZone } from "@/domain/dates";
 import {
   computeImpliedRate,
   convertMinorUnits,
@@ -40,7 +41,11 @@ import type {
   ApiTransactionPreview,
 } from "@/lib/api-types";
 import { notifyDataChanged } from "@/lib/events";
-import { loadQuickEntryCache, saveQuickEntryCache } from "@/lib/offline-store";
+import {
+  EXPECTED_USER_ID_HEADER,
+  loadQuickEntryCache,
+  saveQuickEntryCache,
+} from "@/lib/offline-store";
 
 interface QuickEntrySheetProps {
   open: boolean;
@@ -102,7 +107,8 @@ function QuickEntryForm({
   const router = useRouter();
   const locale = useLocale();
   const { hideAmounts } = useHideAmounts();
-  const { userId, isOnline, enqueueEntry, triggerReplay } = useOfflineQueue();
+  const { userId, isOnline, verifySessionUser, enqueueEntry, triggerReplay } =
+    useOfflineQueue();
   const t = useTranslations("quickEntry");
   const tOffline = useTranslations("offline");
   const tCommon = useTranslations("common");
@@ -130,6 +136,8 @@ function QuickEntryForm({
     key: string;
     data: ApiTransactionPreview;
   } | null>(null);
+  const [previewFailedKey, setPreviewFailedKey] = useState<string | null>(null);
+  const [checkingPreview, setCheckingPreview] = useState(false);
   const [serverToday, setServerToday] = useState(todayIso);
 
   const [type, setType] = useState<"expense" | "income" | "transfer">(
@@ -162,6 +170,10 @@ function QuickEntryForm({
       if (cancelled || !cached || cached.accounts.length === 0) {
         return false;
       }
+      // O5: Derive today and max date on the device from cached timezone, never stale SSR date.
+      const deviceToday = getTodayInTimeZone(
+        cached.timezone || DEFAULT_TIMEZONE,
+      );
       setUsingOfflineCache(true);
       setAccounts(cached.accounts);
       setHomeCurrency(cached.homeCurrency);
@@ -171,8 +183,8 @@ function QuickEntryForm({
       setCachedSafeToSpendMinor(
         cached.incomplete ? null : cached.safeToSpendMinor,
       );
-      setServerToday(todayIso);
-      setDateStr(todayIso);
+      setServerToday(deviceToday);
+      setDateStr(deviceToday);
 
       const defaultAcc =
         cached.accounts.find((a) => a.id === cached.lastUsedAccountId)?.id ??
@@ -195,14 +207,30 @@ function QuickEntryForm({
         return;
       }
 
+      // O1: Verify session user with server before reading/writing cache.
+      const sessionStatus = await verifySessionUser();
+      if (cancelled || sessionStatus === "mismatch") {
+        return;
+      }
+      if (sessionStatus === "offline") {
+        const ok = await loadFromCache();
+        if (!cancelled) {
+          if (!ok) setError(tOffline("noCachedData"));
+          setLoading(false);
+        }
+        return;
+      }
+
       try {
-        const [accRes, catRes, txRes, rateRes, planRes] = await Promise.all([
-          fetch("/api/v1/accounts?view=options"),
-          fetch("/api/v1/categories"),
-          fetch("/api/v1/transactions?limit=1"),
-          fetch("/api/v1/rates"),
-          fetch("/api/v1/plan"),
-        ]);
+        const [meRes, accRes, catRes, txRes, rateRes, planRes] =
+          await Promise.all([
+            fetch("/api/v1/me"),
+            fetch("/api/v1/accounts?view=options"),
+            fetch("/api/v1/categories"),
+            fetch("/api/v1/transactions?limit=1"),
+            fetch("/api/v1/rates"),
+            fetch("/api/v1/plan"),
+          ]);
 
         if (cancelled) return;
 
@@ -215,6 +243,12 @@ function QuickEntryForm({
           return;
         }
 
+        const meData = meRes.ok
+          ? ((await meRes.json()) as {
+              user: { id: string; email: string; name: string };
+              settings: { effectiveTimezone: string };
+            })
+          : null;
         const accData = (await accRes.json()) as {
           accounts: ApiAccountOption[];
           homeCurrency: string;
@@ -258,19 +292,25 @@ function QuickEntryForm({
           accData.accounts.find((a) => a.id !== defaultAcc)?.id ?? "";
         setDestinationAccountId(secondAcc);
 
-        // Cache last known options + safe-to-spend for offline quick entry.
-        void saveQuickEntryCache({
-          userId,
-          updatedAt: new Date().toISOString(),
-          homeCurrency: accData.homeCurrency,
-          todayIso: planData?.todayIso ?? todayIso,
-          accounts: accData.accounts,
-          categories: catData.categories,
-          quickEntryIds: catData.quickEntryIds,
-          lastUsedAccountId: txData.lastUsedAccountId,
-          safeToSpendMinor: planData?.safeToSpendMinor ?? null,
-          incomplete: planData?.incomplete ?? true,
-        });
+        // Cache last known options + safe-to-spend for offline quick entry (verified owner only).
+        if (!meData || meData.user.id === userId) {
+          const nowIso = new Date().toISOString();
+          void saveQuickEntryCache({
+            userId,
+            userEmail: meData?.user.email ?? "",
+            userName: meData?.user.name ?? "",
+            timezone: meData?.settings.effectiveTimezone ?? DEFAULT_TIMEZONE,
+            updatedAt: nowIso,
+            homeCurrency: accData.homeCurrency,
+            accounts: accData.accounts,
+            categories: catData.categories,
+            quickEntryIds: catData.quickEntryIds,
+            lastUsedAccountId: txData.lastUsedAccountId,
+            safeToSpendMinor: planData?.safeToSpendMinor ?? null,
+            safeToSpendUpdatedAt: planData ? nowIso : null,
+            incomplete: planData?.incomplete ?? true,
+          });
+        }
       } catch {
         const ok = await loadFromCache();
         if (!cancelled && !ok) {
@@ -286,7 +326,7 @@ function QuickEntryForm({
     return () => {
       cancelled = true;
     };
-  }, [tCommon, tOffline, todayIso, userId]);
+  }, [tCommon, tOffline, todayIso, userId, verifySessionUser]);
 
   const activeAccount = useMemo(
     () => accounts.find((a) => a.id === accountId) ?? accounts[0] ?? null,
@@ -384,8 +424,7 @@ function QuickEntryForm({
       !isOnline ||
       usingOfflineCache ||
       !activeAccount ||
-      parsedAmountMinor <= 0 ||
-      (type !== "expense" && type !== "transfer")
+      parsedAmountMinor <= 0
     ) {
       return null;
     }
@@ -422,7 +461,7 @@ function QuickEntryForm({
     resolvedDestinationAmountMinor,
   ]);
 
-  // N3: Debounced, cancellable server dry-run preview for every expense and transfer.
+  // O8: Debounced, cancellable server preview for expense, income, and transfer.
   useEffect(() => {
     if (!previewRequest) {
       return;
@@ -438,15 +477,29 @@ function QuickEntryForm({
           signal: controller.signal,
           body: JSON.stringify(body),
         });
-        if (!res.ok || controller.signal.aborted) {
+        if (controller.signal.aborted) {
+          return;
+        }
+        if (!res.ok) {
+          // Ignore superseded responses; mark other failures so user sees notice.
+          const errBody = (await res.json().catch(() => null)) as {
+            code?: string;
+          } | null;
+          if (errBody?.code !== "PREVIEW_SUPERSEDED" && !controller.signal.aborted) {
+            setPreviewFailedKey(key);
+          }
           return;
         }
         const data = (await res.json()) as ApiTransactionPreview;
         if (!controller.signal.aborted) {
+          setPreviewFailedKey(null);
           setPreviewState({ key, data });
         }
       } catch (err) {
         if (err instanceof DOMException && err.name === "AbortError") return;
+        if (!controller.signal.aborted) {
+          setPreviewFailedKey(key);
+        }
       }
     }, 250);
 
@@ -461,12 +514,16 @@ function QuickEntryForm({
       ? previewState.data
       : null;
 
+  const previewFailed =
+    previewRequest !== null && previewFailedKey === previewRequest.key;
+
   const remainingAfterEntry =
     preview && !preview.incomplete ? preview.safeToSpendAfterMinor : null;
 
-  // N3: Show two-tap overspend warning whenever returned safe-to-spend is negative
-  // and strictly lower than the current safe-to-spend.
+  // N3 + O8: Show two-tap overspend warning whenever returned safe-to-spend is negative
+  // and strictly lower than the current safe-to-spend (expense or transfer).
   const wouldOverspend =
+    (type === "expense" || type === "transfer") &&
     preview !== null &&
     !preview.incomplete &&
     preview.safeToSpendAfterMinor < 0 &&
@@ -689,6 +746,53 @@ function QuickEntryForm({
       }
     }
 
+    // O8: On first Save of an online expense or transfer, wait for the matching preview
+    // if it has not yet completed for the current input.
+    if (
+      (type === "expense" || type === "transfer") &&
+      isOnline &&
+      !usingOfflineCache &&
+      previewRequest &&
+      !preview &&
+      !previewFailed &&
+      !overspendConfirmed
+    ) {
+      setCheckingPreview(true);
+      try {
+        const previewRes = await fetch("/api/v1/transactions/preview", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(previewRequest.body),
+        });
+        if (previewRes.ok) {
+          const data = (await previewRes.json()) as ApiTransactionPreview;
+          setPreviewFailedKey(null);
+          setPreviewState({ key: previewRequest.key, data });
+          if (
+            !data.incomplete &&
+            data.safeToSpendAfterMinor < 0 &&
+            data.safeToSpendAfterMinor < data.currentSafeToSpendMinor
+          ) {
+            setOverspendConfirmed(true);
+            return;
+          }
+          if (data.incomplete) {
+            // Show incomplete notice and allow saving on next tap.
+            return;
+          }
+        } else {
+          setPreviewFailedKey(previewRequest.key);
+          // Show failed notice and allow saving on next tap.
+          return;
+        }
+      } catch {
+        setPreviewFailedKey(previewRequest.key);
+        return;
+      } finally {
+        setCheckingPreview(false);
+      }
+    }
+
     // Require second tap if this entry makes safe-to-spend negative.
     if (wouldOverspend && !overspendConfirmed) {
       setOverspendConfirmed(true);
@@ -761,10 +865,13 @@ function QuickEntryForm({
         return;
       }
 
-      // F5: Send only local calendar date `occurredOn`; server sets ordering instant.
+      // F5 + O1: Send only local calendar date `occurredOn` and expected user id header.
       const response = await fetch("/api/v1/transactions", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          [EXPECTED_USER_ID_HEADER]: userId,
+        },
         body: JSON.stringify({
           id: entryId,
           accountId: activeAccount.id,
@@ -780,6 +887,16 @@ function QuickEntryForm({
       });
 
       if (!response.ok) {
+        const errBody = (await response.json().catch(() => null)) as {
+          code?: string;
+        } | null;
+        if (
+          response.status === 409 &&
+          errBody?.code === "SESSION_USER_MISMATCH"
+        ) {
+          window.location.reload();
+          return;
+        }
         setError(tCommon("errorGeneric"));
         return;
       }
@@ -1151,6 +1268,23 @@ function QuickEntryForm({
         </div>
       ) : null}
 
+      {/* O8: Preview failed or incomplete notice (never blocks saving) */}
+      {previewFailed ? (
+        <p
+          role="status"
+          className="rounded-xl border border-border bg-muted/50 px-3.5 py-2.5 text-xs text-muted-foreground"
+        >
+          {t("previewFailedNotice")}
+        </p>
+      ) : preview && preview.incomplete ? (
+        <p
+          role="status"
+          className="rounded-xl border border-border bg-muted/50 px-3.5 py-2.5 text-xs text-muted-foreground"
+        >
+          {t("previewIncompleteNotice")}
+        </p>
+      ) : null}
+
       {error ? (
         <p role="alert" className="text-sm text-destructive">
           {error}
@@ -1162,22 +1296,24 @@ function QuickEntryForm({
         size="lg"
         variant={wouldOverspend && overspendConfirmed ? "destructive" : "default"}
         className="min-h-12 w-full text-base"
-        disabled={submitting}
+        disabled={submitting || checkingPreview}
       >
-        {submitting
-          ? t("saving")
-          : wouldOverspend && overspendConfirmed
-            ? t("saveAnyway")
-            : remainingAfterEntry !== null
-              ? t.rich("saveWithRemaining", {
-                  amount: () => (
-                    <Amount
-                      minorUnits={remainingAfterEntry}
-                      currency={homeCurrency}
-                    />
-                  ),
-                })
-              : t("save")}
+        {checkingPreview
+          ? t("checkingPreview")
+          : submitting
+            ? t("saving")
+            : wouldOverspend && overspendConfirmed
+              ? t("saveAnyway")
+              : remainingAfterEntry !== null
+                ? t.rich("saveWithRemaining", {
+                    amount: () => (
+                      <Amount
+                        minorUnits={remainingAfterEntry}
+                        currency={homeCurrency}
+                      />
+                    ),
+                  })
+                : t("save")}
       </Button>
     </form>
   );

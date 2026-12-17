@@ -3,8 +3,14 @@ import createNextIntlPlugin from "next-intl/plugin";
 
 const withNextIntl = createNextIntlPlugin("./src/i18n/request.ts");
 
+const SW_BUILD_ID =
+  process.env.SW_BUILD_ID ?? `${Date.now().toString(36)}`;
+
 const nextConfig: NextConfig = {
   output: "standalone",
+  env: {
+    SW_BUILD_ID,
+  },
   outputFileTracingIncludes: {
     "/api/v1/me": ["./node_modules/drizzle-orm/**/*"],
   },

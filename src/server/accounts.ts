@@ -704,13 +704,14 @@ export async function updateAccount(
       };
     }
 
-    // F12: A credit account that still owes money cannot be archived.
-    if (input.archived === true && nextType === "credit" && mergedBalanceMinor > 0) {
+    // F12 + N3: An archived credit account cannot owe money (validated on merged archived state and merged balance).
+    const nextArchived = input.archived ?? existing.archived;
+    if (nextArchived && nextType === "credit" && mergedBalanceMinor > 0) {
       return {
         ok: false as const,
         status: 409,
         code: "CREDIT_OWES_MONEY",
-        error: "Cannot archive a credit account that still owes money",
+        error: "An archived credit account cannot owe money",
       };
     }
 

@@ -45,11 +45,15 @@ Pocket Assist ships a Web App Manifest (`/manifest.webmanifest`) and a service w
   button, and choose **Add to Home Screen**.
 - **Installing on Android (Chrome / Edge / Firefox):** open your Pocket Assist URL, open the browser
   menu, and tap **Install app** or **Add to Home screen**.
-- **What works offline:** **Quick entry** for expenses and income. While offline, Quick entry uses
-  your last synced accounts, categories, and safe-to-spend reference, saves new entries to IndexedDB
-  on your device, and replays them in order when you return online or reopen the app. Transfers,
-  Activity, Plan, and Insights require a connection. API responses and authenticated pages with your
-  balances are never cached by the service worker.
+- **What works offline:** **Quick entry** for expenses and income. On every authenticated load,
+  Pocket Assist caches your active accounts, categories, ranked quick-entry categories, timezone,
+  and last safe-to-spend reference in IndexedDB on your device. If you go offline (including a cold
+  start via `/offline`), Quick entry uses that local cache for the last verified user on this
+  device, derives today's date from your cached timezone, queues entries locally, and replays them
+  one by one in order once your session is verified back online. Transfers, Activity, Plan, and
+  Insights require a connection; Home and Insights show their last loaded timestamp while offline
+  and disable actions that need a connection. API responses and authenticated HTML pages are never
+  cached by the service worker.
 
 ## How do I…
 

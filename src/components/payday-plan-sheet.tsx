@@ -141,11 +141,11 @@ function PaydayPlanForm({
       <div className="celebration-card rounded-xl border border-emerald-500/35 bg-emerald-500/10 px-4 py-3 text-emerald-950 dark:text-emerald-100">
         <span
           aria-hidden="true"
-          className="celebration-spark absolute end-8 top-2 size-1.5 rounded-full bg-emerald-500"
+          className="celebration-spark absolute end-8 inset-block-start-2 size-1.5 rounded-full bg-emerald-500"
         />
         <span
           aria-hidden="true"
-          className="celebration-spark absolute end-16 bottom-2 size-1 rounded-full bg-teal-400 [animation-delay:160ms]"
+          className="celebration-spark absolute end-16 inset-block-end-2 size-1 rounded-full bg-teal-400 [animation-delay:160ms]"
         />
         <div className="flex items-center gap-2.5">
           <div
@@ -173,6 +173,17 @@ function PaydayPlanForm({
           className="rounded-xl border border-border bg-muted/50 px-4 py-3 text-xs text-muted-foreground"
         >
           {t("paydaySweepSkippedIncomplete", {
+            pairs: snapshot.missingRatePairs.join(", "),
+          })}
+        </div>
+      ) : null}
+
+      {snapshot.safeToSpendAfterIncomplete ? (
+        <div
+          role="status"
+          className="rounded-xl border border-border bg-muted/50 px-4 py-3 text-xs text-muted-foreground"
+        >
+          {t("paydayRemainderIncompleteNotice", {
             pairs: snapshot.missingRatePairs.join(", "),
           })}
         </div>
@@ -245,10 +256,16 @@ function PaydayPlanForm({
         <div className="flex items-center justify-between gap-4 py-3.5 text-base font-semibold">
           <dt>{t("paydaySafeToSpend")}</dt>
           <dd>
-            <Amount
-              minorUnits={snapshot.safeToSpendAfterMinor}
-              currency={homeCurrency}
-            />
+            {snapshot.safeToSpendAfterIncomplete ? (
+              <span className="text-muted-foreground">
+                {t("paydayIncompleteRemainder")}
+              </span>
+            ) : (
+              <Amount
+                minorUnits={snapshot.safeToSpendAfterMinor}
+                currency={homeCurrency}
+              />
+            )}
           </dd>
         </div>
       </dl>

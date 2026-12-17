@@ -28,7 +28,7 @@ import {
   computePaydaySweepAndFloor,
   computePotAndGoalMetrics,
   computeSafeToSpend,
-  computeUsualDailySpend,
+  computeUsualDailySpendDetailed,
   validateCatchUpNamedSpends,
   type GoalProjection,
   type LateSalaryState,
@@ -77,7 +77,6 @@ import {
   type SalaryPaydayExecutor,
 } from "./recurring";
 import {
-  validateAndResolveTransactionValuesTx,
   verifyAccountsBalanceSafeTx,
   type TransactionWithDetails,
 } from "./transactions";
@@ -106,6 +105,8 @@ export interface PlanSummary {
   } | null;
   lateSalary: LateSalaryState;
   usualDailySpendMinor: number | null;
+  usualDailySpendIncomplete: boolean;
+  usualDailySpendMissingRatePairs: string[];
   overspendGoalDays: number | null;
   pot: {
     balanceMinor: number;
@@ -262,6 +263,7 @@ function buildSnapshotFromPeriod(p: PeriodRow): PaydayPlanSnapshot {
     savingMinor: p.savingMinor,
     sweptMinor: p.sweptMinor,
     safeToSpendAfterMinor: p.safeToSpendAfterMinor,
+    safeToSpendAfterIncomplete: p.safeToSpendAfterIncomplete,
     sweepSkippedIncomplete: p.sweepSkippedIncomplete,
     missingRatePairs: p.missingRatePairs,
   };
@@ -497,9 +499,13 @@ async function computePlanSnapshotTx(
     nextSalaryDate: assembled.nextSalaryDate,
   });
 
-  // N7: Compute usual daily spend using ALL accounts (including archived) for type & custom rate.
-  const dailySpendSamples: { occurredOn: string; spendHomeMinor: number }[] =
-    [];
+  // N7 + N2: Compute usual daily spend using ALL accounts (including archived),
+  // never counting unpriced transactions as zero.
+  const dailySpendSamples: {
+    occurredOn: string;
+    spendHomeMinor: number | null;
+    missingRatePair?: string | null;
+  }[] = [];
   for (const tx of recentSpendTxs) {
     const acc = accountById.get(tx.accountId);
     const isCredit = acc?.type === "credit";
@@ -532,19 +538,20 @@ async function computePlanSnapshotTx(
         );
       }
     }
-    if (spendHomeMinor !== null) {
-      dailySpendSamples.push({
-        occurredOn: tx.occurredOn,
-        spendHomeMinor,
-      });
-    }
+    dailySpendSamples.push({
+      occurredOn: tx.occurredOn,
+      spendHomeMinor,
+      missingRatePair:
+        spendHomeMinor === null ? `${tx.currency}->${homeCurrency}` : null,
+    });
   }
 
-  const usualDailySpendMinor = computeUsualDailySpend({
+  const usualDailySpendResult = computeUsualDailySpendDetailed({
     samples: dailySpendSamples,
     earliestHistoryDate: earliestTxRows[0]?.occurredOn ?? null,
     todayIso,
   });
+  const usualDailySpendMinor = usualDailySpendResult.usualDailySpendMinor;
 
   const lateSalary = computeLateSalaryState({
     nextSalaryDate: assembled.nextSalaryDate,
@@ -647,6 +654,8 @@ async function computePlanSnapshotTx(
       : null,
     lateSalary,
     usualDailySpendMinor,
+    usualDailySpendIncomplete: usualDailySpendResult.incomplete,
+    usualDailySpendMissingRatePairs: usualDailySpendResult.missingRatePairs,
     overspendGoalDays,
     pot: {
       balanceMinor: potBalanceMinor,
@@ -732,30 +741,14 @@ export async function getPlanPageData(userId: string): Promise<PlanPageData> {
   );
 }
 
-class DryRunRollback extends Error {
-  readonly result: TransactionPreviewResult;
-  constructor(result: TransactionPreviewResult) {
-    super("DryRunRollback");
-    this.name = "DryRunRollback";
-    this.result = result;
-  }
-}
-
-class DryRunValidationRollback extends Error {
-  readonly status: number;
-  readonly code?: string;
-  constructor(status: number, message: string, code?: string) {
-    super(message);
-    this.name = "DryRunValidationRollback";
-    this.status = status;
-    this.code = code;
-  }
-}
+const inFlightPreviewSeqByUser = new Map<string, number>();
 
 /**
- * N3: Dry-run preview of a proposed transaction (expense, income, or transfer).
- * Applies the entry inside a DB transaction, computes the plan summary with the
- * normal function, and ALWAYS rolls back so nothing can ever persist.
+ * O8: Quick-entry preview of a proposed transaction (expense, income, or transfer).
+ * - Does NO persistent work at all (no user_settings creation, no rate cache writes).
+ * - Takes NO row locks (plain reads inside a single REPEATABLE READ read-only transaction).
+ * - Computes before and after in ONE pass using the exact same domain safe-to-spend functions.
+ * - Limited to one in-flight preview per user (a newer request supersedes the older).
  */
 export async function previewTransactionImpact(
   userId: string,
@@ -764,94 +757,258 @@ export async function previewTransactionImpact(
   | { ok: true; preview: TransactionPreviewResult }
   | { ok: false; status: number; code?: string; error: string }
 > {
-  const settings = await getOrCreateUserSettings(userId);
-  await prefetchPlanRates(userId, settings);
+  const mySeq = (inFlightPreviewSeqByUser.get(userId) ?? 0) + 1;
+  inFlightPreviewSeqByUser.set(userId, mySeq);
 
   try {
-    await db.transaction(async (tx) => {
-      const before = await computePlanSnapshotTx(tx, userId, settings);
+    return await db.transaction(
+      async (tx) => {
+        if (inFlightPreviewSeqByUser.get(userId) !== mySeq) {
+          return {
+            ok: false as const,
+            status: 409,
+            code: "PREVIEW_SUPERSEDED",
+            error: "Superseded by a newer preview request",
+          };
+        }
 
-      const occurredOn =
-        input.occurredOn ?? getTodayInTimeZone(settings.timezone);
-      const resolved = await validateAndResolveTransactionValuesTx(
-        tx,
-        userId,
-        settings,
-        {
-          accountId: input.accountId,
-          type: input.type,
-          amountMinor: input.amountMinor,
-          categoryId: null,
-          occurredOn,
-          occurredAt: new Date(),
-          note: null,
-          destinationAccountId: input.destinationAccountId ?? null,
-          destinationAmountMinor: input.destinationAmountMinor ?? null,
-          originalAmountMinor: null,
-          originalCurrency: null,
-        },
-        [],
-        { isNew: true },
-      );
+        // Plain read of userSettings without creating a row if absent.
+        const [settingsRow] = await tx
+          .select()
+          .from(userSettings)
+          .where(eq(userSettings.userId, userId))
+          .limit(1);
 
-      if (!resolved.ok) {
-        throw new DryRunValidationRollback(
-          resolved.status,
-          resolved.error,
-          resolved.code,
-        );
-      }
+        const settings: UserSettingsRow = settingsRow ?? {
+          userId,
+          homeCurrency: "EGP",
+          activeCurrencies: ["EGP", "USD", "EUR"],
+          locale: "en",
+          timezone: null,
+          hideAmounts: false,
+          minimumMonthlySavingMinor: 0,
+          lastCatchUpAt: null,
+          onboardingCompletedAt: null,
+          dismissedRecapWeek: null,
+          lastCelebratedGoalMilestone: 0,
+          lastCelebratedStreakMilestone: 0,
+          createdAt: new Date(),
+          updatedAt: new Date(),
+        };
 
-      await tx.insert(transaction).values({
-        id: crypto.randomUUID(),
-        userId,
-        ...resolved.values,
-      });
+        const todayIso = getTodayInTimeZone(settings.timezone);
+        const occurredOn = input.occurredOn ?? todayIso;
 
-      await verifyAccountsBalanceSafeTx(
-        tx,
-        userId,
-        settings.homeCurrency,
-        resolved.lockedAccounts,
-      );
+        if (!isBoundedIsoDate(occurredOn)) {
+          return {
+            ok: false as const,
+            status: 400,
+            error: "Invalid transaction date (must be within 2000-2100)",
+          };
+        }
+        if (occurredOn > todayIso) {
+          return {
+            ok: false as const,
+            status: 400,
+            error: "Future-dated transactions are not allowed",
+          };
+        }
+        if (input.amountMinor <= 0) {
+          return {
+            ok: false as const,
+            status: 400,
+            error: "Amount must be a positive integer",
+          };
+        }
 
-      const after = await computePlanSnapshotTx(tx, userId, settings);
+        // Single read-only pass for both before and after.
+        const before = await computePlanSnapshotTx(tx, userId, settings);
 
-      throw new DryRunRollback({
-        currentSafeToSpendMinor: before.summary.safeToSpendMinor,
-        safeToSpendAfterMinor: after.summary.safeToSpendMinor,
-        incomplete: after.summary.incomplete,
-        missingRatePairs: after.summary.missingRatePairs,
-      });
-    });
+        if (inFlightPreviewSeqByUser.get(userId) !== mySeq) {
+          return {
+            ok: false as const,
+            status: 409,
+            code: "PREVIEW_SUPERSEDED",
+            error: "Superseded by a newer preview request",
+          };
+        }
 
-    // Structurally unreachable because the transaction always throws DryRunRollback.
-    return {
-      ok: false,
-      status: 500,
-      error: "Preview failed to roll back",
-    };
-  } catch (err) {
-    if (err instanceof DryRunRollback) {
-      return { ok: true, preview: err.result };
+        const accountById = new Map(before.accounts.map((a) => [a.id, a]));
+        const sourceAcc = accountById.get(input.accountId);
+        if (!sourceAcc) {
+          return { ok: false as const, status: 404, error: "Account not found" };
+        }
+        if (sourceAcc.archived) {
+          return {
+            ok: false as const,
+            status: 400,
+            code: "ACCOUNT_ARCHIVED",
+            error: "Cannot post a transaction to an archived account",
+          };
+        }
+
+        let destAcc: AccountWithComputed | null = null;
+        let destAmountMinor = input.amountMinor;
+        if (input.type === "transfer") {
+          if (!input.destinationAccountId) {
+            return {
+              ok: false as const,
+              status: 400,
+              error: "Transfer requires a destination account",
+            };
+          }
+          if (input.destinationAccountId === input.accountId) {
+            return {
+              ok: false as const,
+              status: 400,
+              error: "Transfer source and destination accounts must differ",
+            };
+          }
+          destAcc = accountById.get(input.destinationAccountId) ?? null;
+          if (!destAcc) {
+            return {
+              ok: false as const,
+              status: 404,
+              error: "Destination account not found",
+            };
+          }
+          if (destAcc.archived) {
+            return {
+              ok: false as const,
+              status: 400,
+              code: "ACCOUNT_ARCHIVED",
+              error: "Cannot transfer to an archived account",
+            };
+          }
+          if (sourceAcc.currency !== destAcc.currency) {
+            if (
+              input.destinationAmountMinor === null ||
+              input.destinationAmountMinor === undefined ||
+              input.destinationAmountMinor <= 0
+            ) {
+              return {
+                ok: false as const,
+                status: 400,
+                error:
+                  "Cross-currency transfer requires destinationAmountMinor",
+              };
+            }
+            destAmountMinor = input.destinationAmountMinor;
+          }
+        }
+
+        // Compute simulated post-entry account balances in memory.
+        const amtBig = BigInt(input.amountMinor);
+        const destAmtBig = BigInt(destAmountMinor);
+        const afterAccounts: PlanAccountInput[] = [];
+
+        try {
+          for (const acc of before.accounts) {
+            let balBig = BigInt(acc.balanceMinor);
+            if (acc.id === sourceAcc.id) {
+              if (acc.type === "credit") {
+                if (input.type === "expense" || input.type === "transfer") {
+                  balBig += amtBig;
+                } else if (input.type === "income") {
+                  balBig -= amtBig;
+                }
+              } else {
+                if (input.type === "expense" || input.type === "transfer") {
+                  balBig -= amtBig;
+                } else if (input.type === "income") {
+                  balBig += amtBig;
+                }
+              }
+            }
+            if (destAcc && acc.id === destAcc.id && input.type === "transfer") {
+              balBig += acc.type === "credit" ? -destAmtBig : destAmtBig;
+            }
+
+            const nextBalanceMinor = toSafeInteger(balBig, "Account balance");
+            if (
+              (acc.id === sourceAcc.id || acc.id === destAcc?.id) &&
+              acc.currency !== settings.homeCurrency &&
+              acc.customRateToHome
+            ) {
+              convertMinorUnits(
+                nextBalanceMinor,
+                acc.currency,
+                settings.homeCurrency,
+                acc.customRateToHome,
+              );
+            }
+
+            afterAccounts.push({
+              id: acc.id,
+              type: acc.type,
+              currency: acc.currency,
+              archived: acc.archived,
+              includeInSpendable: acc.includeInSpendable,
+              balanceMinor: nextBalanceMinor,
+              customRateToHome: acc.customRateToHome,
+            });
+          }
+        } catch {
+          return {
+            ok: false as const,
+            status: 400,
+            code: "BALANCE_OVERFLOW",
+            error:
+              "Transaction would push an account balance beyond safe integer bounds",
+          };
+        }
+
+        const planRecurringInputs: PlanRecurringInput[] =
+          before.recurringItems.map((r) => ({
+            id: r.id,
+            kind: r.kind,
+            active: r.active,
+            startsPeriod: r.startsPeriod,
+            currency: r.currency,
+            expectedAmountMinor: r.expectedAmountMinor,
+            intervalUnit: r.intervalUnit,
+            intervalCount: r.intervalCount,
+            anchorDay: r.anchorDay,
+            nextDueDate: r.nextDueDate,
+            lastPaidDate: r.lastPaidDate,
+            createdOn: toLocalIsoDateInTimeZone(r.createdAt, settings.timezone),
+            defaultAccountId: r.defaultAccountId,
+          }));
+
+        const assembledAfter = assembleSafeToSpendInputs({
+          homeCurrency: settings.homeCurrency,
+          todayIso,
+          accounts: afterAccounts,
+          recurringItems: planRecurringInputs,
+          dailyRates: before.dailyQuotes,
+        });
+
+        const safeAfter = computeSafeToSpend({
+          spendableCashMinor: assembledAfter.spendableCashMinor,
+          potBalanceMinor: before.summary.pot.balanceMinor,
+          billsReservedMinor: assembledAfter.billsReservedMinor,
+          creditOwedMinor: assembledAfter.creditOwedMinor,
+          setAsidesMinor: assembledAfter.setAsidesMinor,
+          todayIso,
+          nextSalaryDate: assembledAfter.nextSalaryDate,
+        });
+
+        return {
+          ok: true as const,
+          preview: {
+            currentSafeToSpendMinor: before.summary.safeToSpendMinor,
+            safeToSpendAfterMinor: safeAfter.safeToSpendMinor,
+            incomplete: assembledAfter.incomplete,
+            missingRatePairs: assembledAfter.missingRatePairs,
+          },
+        };
+      },
+      { isolationLevel: "repeatable read", accessMode: "read only" },
+    );
+  } finally {
+    if (inFlightPreviewSeqByUser.get(userId) === mySeq) {
+      inFlightPreviewSeqByUser.delete(userId);
     }
-    if (err instanceof DryRunValidationRollback) {
-      return {
-        ok: false,
-        status: err.status,
-        code: err.code,
-        error: err.message,
-      };
-    }
-    if (err instanceof Error && err.name === "BalanceOverflowRollback") {
-      return {
-        ok: false,
-        status: 400,
-        code: "BALANCE_OVERFLOW",
-        error: err.message,
-      };
-    }
-    throw err;
   }
 }
 
@@ -897,6 +1054,16 @@ export const executeSalaryPaydayTx: SalaryPaydayExecutor = async (params) => {
       status: 409,
       code: "PERIOD_START_BEFORE_CURRENT",
       error: "A new period cannot start before the current period's start date",
+    };
+  }
+
+  // N5: At most one period may start on a given local date.
+  if (latestPeriod && occurredOn === latestPeriod.startDate) {
+    return {
+      ok: false as const,
+      status: 409,
+      code: "PERIOD_START_DATE_CONFLICT",
+      error: "A period already starts on this date",
     };
   }
 
@@ -1028,6 +1195,7 @@ export const executeSalaryPaydayTx: SalaryPaydayExecutor = async (params) => {
   }
 
   const finalMissingPairs = Array.from(snapshotMissingPairs).sort();
+  const safeToSpendAfterIncomplete = postSnapshot.summary.incomplete;
 
   const [finalPeriod] = await tx
     .update(period)
@@ -1039,6 +1207,7 @@ export const executeSalaryPaydayTx: SalaryPaydayExecutor = async (params) => {
       savingMinor: floorMinor,
       sweptMinor: sweepMinor,
       safeToSpendAfterMinor: postSnapshot.summary.safeToSpendMinor,
+      safeToSpendAfterIncomplete,
       sweepSkippedIncomplete,
       missingRatePairs: finalMissingPairs,
     })
@@ -1052,6 +1221,10 @@ export const executeSalaryPaydayTx: SalaryPaydayExecutor = async (params) => {
   };
 };
 
+/**
+ * N4: Returns the immutable payday confirmation snapshot stored at confirmation
+ * time, looked up by `salaryTransactionId` without overwriting from live edits.
+ */
 export async function loadExistingPaydayPlanTx(
   tx: DbOrTx,
   userId: string,
@@ -1069,22 +1242,7 @@ export async function loadExistingPaydayPlanTx(
     .limit(1);
   if (!p) return null;
 
-  const [settingsRow] = await tx
-    .select({ homeCurrency: userSettings.homeCurrency })
-    .from(userSettings)
-    .where(eq(userSettings.userId, userId))
-    .limit(1);
-
-  const homeCurrency = settingsRow?.homeCurrency ?? "EGP";
-  const hydrated = await hydratePeriodLiveSalaryTx(
-    tx,
-    userId,
-    p,
-    homeCurrency,
-    [],
-  );
-
-  return buildSnapshotFromPeriod(hydrated);
+  return buildSnapshotFromPeriod(p);
 }
 
 export async function getPeriodById(

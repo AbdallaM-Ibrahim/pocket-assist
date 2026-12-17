@@ -60,6 +60,8 @@ export interface InsightsAccountSnapshot {
   currency: string;
   balanceMinor: number;
   customRateToHome: string | null;
+  /** Local YYYY-MM-DD creation date; account contributes nothing before this date. */
+  createdOn?: string;
 }
 
 export interface CategorySpendingRow {
@@ -67,8 +69,8 @@ export interface CategorySpendingRow {
   categoryName: string;
   isUntracked: boolean;
   currentMinor: number;
-  /** Rounded percentage 0..100 */
-  sharePercent: number;
+  /** Rounded percentage 0..100, or null when current window is incomplete. */
+  sharePercent: number | null;
   previousAverageMinor: number | null;
   deltaMinor: number | null;
   deltaPercent: number | null;
@@ -79,17 +81,22 @@ export interface CategorySpendingSummary {
   previousPeriodCount: number;
   totalSpentMinor: number;
   rows: CategorySpendingRow[];
+  incomplete: boolean;
+  missingRatePairs: string[];
 }
 
 export interface PeriodSavingsRateRow {
   periodId: string;
   startDate: string;
   endDate: string;
+  isCurrent: boolean;
   incomeMinor: number;
   spendingMinor: number;
   savedMinor: number;
-  /** Rounded integer percentage of income, or null if income <= 0. */
+  /** Rounded integer percentage of income, or null if income <= 0 or incomplete. */
   savingsRatePercent: number | null;
+  incomplete: boolean;
+  missingRatePairs: string[];
 }
 
 export interface NetWorthPoint {
@@ -105,6 +112,7 @@ export interface NetWorthHistory {
   points: NetWorthPoint[];
   incomplete: boolean;
   missingRateCurrencies: string[];
+  missingRatePairs: string[];
 }
 
 export interface GoalWhatIfResult {
@@ -123,6 +131,7 @@ export interface StreakSummary {
 
 export type WeeklyRecapInsight =
   | { kind: "no_activity" }
+  | { kind: "no_spending" }
   | { kind: "untracked_high"; untrackedPercent: number }
   | {
       kind: "category_increase";
@@ -141,11 +150,14 @@ export interface WeeklyRecapSummary {
   previousWeekEnd: string;
   spentThisWeekMinor: number;
   spentPreviousWeekMinor: number;
-  spentDeltaMinor: number;
+  spentDeltaMinor: number | null;
   savedThisWeekMinor: number;
   /** Positive = projected finish moved earlier by N days; negative = later; null = no goal/projection. */
   goalMovementDays: number | null;
-  insight: WeeklyRecapInsight;
+  /** Null when incomplete rates prevent a reliable insight. */
+  insight: WeeklyRecapInsight | null;
+  incomplete: boolean;
+  missingRatePairs: string[];
   /** True on Friday..Sunday when not yet dismissed for this ISO week. */
   showOnHome: boolean;
 }
@@ -255,7 +267,11 @@ export function buildPeriodWindows(params: {
 
 /**
  * A1: Spending by category for the current period vs the average of up to 3
- * previous periods. Untracked is kept as its own row. Transfers are never spending.
+ * previous periods. Untracked is kept as its own row with positive corrections
+ * netted against Untracked spending within each window (floored at zero).
+ * Categories with spending only in previous periods are included with 0 current spend.
+ * Transfers are never spending. Missing exchange rates mark the metric incomplete
+ * and withhold dependent shares/comparisons.
  */
 export function computeCategorySpending(params: {
   transactions: readonly InsightsTransactionInput[];
@@ -264,8 +280,10 @@ export function computeCategorySpending(params: {
   earliestHistoryDate: string | null;
   untrackedCategoryId: string | null;
   untrackedLabel?: string;
+  homeCurrency?: string;
 }): CategorySpendingSummary {
   const untrackedLabel = params.untrackedLabel ?? "Untracked";
+  const homeCurrency = params.homeCurrency ?? "EGP";
   const { current, previous } = buildPeriodWindows({
     periods: params.periods,
     todayIso: params.todayIso,
@@ -296,76 +314,137 @@ export function computeCategorySpending(params: {
     };
   };
 
-  const currentTotals = new Map<
+  const bucketMeta = new Map<
     string,
     {
       categoryId: string | null;
       categoryName: string;
       isUntracked: boolean;
-      amount: bigint;
     }
   >();
 
-  const prevTotals = new Map<string, bigint>();
+  const currentTotals = new Map<string, bigint>();
+  // Per-previous-period totals so Untracked is floored at 0 within each window independently.
+  const prevWindowTotals: Map<string, bigint>[] = previous.map(
+    () => new Map<string, bigint>(),
+  );
+
+  let currentIncomplete = false;
+  let prevIncomplete = false;
+  const missingPairs = new Set<string>();
 
   for (const tx of params.transactions) {
-    const spend = getTransactionSpendHomeMinor(tx);
-    if (spend === 0) continue;
+    if (tx.type !== "expense" && tx.type !== "adjustment") continue;
 
-    if (tx.occurredOn >= current.from && tx.occurredOn <= current.to) {
+    const inCurrent =
+      tx.occurredOn >= current.from && tx.occurredOn <= current.to;
+    if (inCurrent) {
+      if (tx.amountHomeMinor === null) {
+        currentIncomplete = true;
+        missingPairs.add(`${tx.currency}->${homeCurrency}`);
+        continue;
+      }
+      const spend = getTransactionSpendHomeMinor(tx);
+      if (spend === 0) continue;
       const bucket = resolveBucket(tx);
-      const existing = currentTotals.get(bucket.key);
-      if (existing) {
-        existing.amount += BigInt(spend);
-      } else {
-        currentTotals.set(bucket.key, {
+      if (!bucketMeta.has(bucket.key)) {
+        bucketMeta.set(bucket.key, {
           categoryId: bucket.categoryId,
           categoryName: bucket.categoryName,
           isUntracked: bucket.isUntracked,
-          amount: BigInt(spend),
         });
       }
+      currentTotals.set(
+        bucket.key,
+        (currentTotals.get(bucket.key) ?? BigInt(0)) + BigInt(spend),
+      );
       continue;
     }
 
-    for (const prevWin of previous) {
+    for (let pIdx = 0; pIdx < previous.length; pIdx++) {
+      const prevWin = previous[pIdx];
       if (tx.occurredOn >= prevWin.from && tx.occurredOn <= prevWin.to) {
+        if (tx.amountHomeMinor === null) {
+          prevIncomplete = true;
+          missingPairs.add(`${tx.currency}->${homeCurrency}`);
+          break;
+        }
+        const spend = getTransactionSpendHomeMinor(tx);
+        if (spend === 0) break;
         const bucket = resolveBucket(tx);
-        prevTotals.set(
+        if (!bucketMeta.has(bucket.key)) {
+          bucketMeta.set(bucket.key, {
+            categoryId: bucket.categoryId,
+            categoryName: bucket.categoryName,
+            isUntracked: bucket.isUntracked,
+          });
+        }
+        const winMap = prevWindowTotals[pIdx];
+        winMap.set(
           bucket.key,
-          (prevTotals.get(bucket.key) ?? BigInt(0)) + BigInt(spend),
+          (winMap.get(bucket.key) ?? BigInt(0)) + BigInt(spend),
         );
         break;
       }
     }
   }
 
+  // N7: Floor Untracked at zero within each window independently.
+  if (currentTotals.has(UNTRACKED_KEY)) {
+    const raw = currentTotals.get(UNTRACKED_KEY)!;
+    currentTotals.set(UNTRACKED_KEY, raw > BigInt(0) ? raw : BigInt(0));
+  }
+
+  const prevTotals = new Map<string, bigint>();
+  for (const winMap of prevWindowTotals) {
+    if (winMap.has(UNTRACKED_KEY)) {
+      const raw = winMap.get(UNTRACKED_KEY)!;
+      winMap.set(UNTRACKED_KEY, raw > BigInt(0) ? raw : BigInt(0));
+    }
+    for (const [key, amount] of winMap.entries()) {
+      if (amount > BigInt(0)) {
+        prevTotals.set(key, (prevTotals.get(key) ?? BigInt(0)) + amount);
+      }
+    }
+  }
+
   let totalSpentBig = BigInt(0);
-  for (const item of currentTotals.values()) {
-    if (item.amount > BigInt(0)) {
-      totalSpentBig += item.amount;
+  for (const amount of currentTotals.values()) {
+    if (amount > BigInt(0)) {
+      totalSpentBig += amount;
     }
   }
   const totalSpentMinor = toSafeInteger(totalSpentBig, "Total category spend");
 
   const prevCount = previous.length;
+  const incomplete = currentIncomplete || prevIncomplete;
   const rows: CategorySpendingRow[] = [];
 
-  for (const [key, item] of currentTotals.entries()) {
-    const currentMinor = toSafeInteger(item.amount, "Category spend");
-    // Only show rows with positive spend (or Untracked if non-zero).
-    if (currentMinor <= 0 && !item.isUntracked) continue;
-    if (currentMinor === 0) continue;
+  for (const [key, meta] of bucketMeta.entries()) {
+    const currentAmountBig = currentTotals.get(key) ?? BigInt(0);
+    const currentMinor = toSafeInteger(
+      currentAmountBig > BigInt(0) ? currentAmountBig : BigInt(0),
+      "Category spend",
+    );
 
-    const sharePercent =
-      totalSpentBig > BigInt(0) && item.amount > BigInt(0)
+    const prevSum = prevTotals.get(key) ?? BigInt(0);
+    const hasPreviousSpend = prevCount > 0 && prevSum > BigInt(0);
+
+    // Include categories with positive current spend OR positive previous-period spend (N7).
+    if (currentMinor <= 0 && !hasPreviousSpend) {
+      continue;
+    }
+
+    const sharePercent = currentIncomplete
+      ? null
+      : totalSpentBig > BigInt(0) && currentAmountBig > BigInt(0)
         ? Math.max(
             0,
             Math.min(
               100,
               toSafeInteger(
                 divideRoundHalfAwayFromZero(
-                  item.amount * BigInt(100),
+                  currentAmountBig * BigInt(100),
                   totalSpentBig,
                 ),
                 "Category share",
@@ -378,28 +457,29 @@ export function computeCategorySpending(params: {
     let deltaMinor: number | null = null;
     let deltaPercent: number | null = null;
 
-    if (prevCount > 0) {
-      const prevSum = prevTotals.get(key) ?? BigInt(0);
+    if (prevCount > 0 && !prevIncomplete) {
       previousAverageMinor = toSafeInteger(
         divideRoundHalfAwayFromZero(prevSum, BigInt(prevCount)),
         "Previous category average",
       );
-      deltaMinor = currentMinor - previousAverageMinor;
-      if (previousAverageMinor > 0) {
-        deltaPercent = toSafeInteger(
-          divideRoundHalfAwayFromZero(
-            BigInt(deltaMinor) * BigInt(100),
-            BigInt(previousAverageMinor),
-          ),
-          "Category delta percent",
-        );
+      if (!currentIncomplete) {
+        deltaMinor = currentMinor - previousAverageMinor;
+        if (previousAverageMinor > 0) {
+          deltaPercent = toSafeInteger(
+            divideRoundHalfAwayFromZero(
+              BigInt(deltaMinor) * BigInt(100),
+              BigInt(previousAverageMinor),
+            ),
+            "Category delta percent",
+          );
+        }
       }
     }
 
     rows.push({
-      categoryId: item.categoryId,
-      categoryName: item.categoryName,
-      isUntracked: item.isUntracked,
+      categoryId: meta.categoryId,
+      categoryName: meta.categoryName,
+      isUntracked: meta.isUntracked,
       currentMinor,
       sharePercent,
       previousAverageMinor,
@@ -408,13 +488,17 @@ export function computeCategorySpending(params: {
     });
   }
 
-  // Sort normal categories descending by spend; keep Untracked as its own row at the end.
+  // Sort normal categories descending by current spend (then previous avg); keep Untracked at the end.
   rows.sort((a, b) => {
     if (a.isUntracked !== b.isUntracked) {
       return a.isUntracked ? 1 : -1;
     }
     if (b.currentMinor !== a.currentMinor) {
       return b.currentMinor - a.currentMinor;
+    }
+    const prevDiff = (b.previousAverageMinor ?? 0) - (a.previousAverageMinor ?? 0);
+    if (prevDiff !== 0) {
+      return prevDiff;
     }
     return a.categoryName.localeCompare(b.categoryName);
   });
@@ -424,27 +508,34 @@ export function computeCategorySpending(params: {
     previousPeriodCount: prevCount,
     totalSpentMinor,
     rows,
+    incomplete,
+    missingRatePairs: Array.from(missingPairs).sort(),
   };
 }
 
 /**
  * A2: Savings rate per period for the last up to 6 periods.
- * - income: sum of home-currency `income` transactions in the period window.
- * - spending: sum of home-currency `expense` + `adjustment` spending (never transfers).
- * - saved: sum of `pot_entries` (floor + sweep + manual - withdrawals; `invest` excluded).
- * - savingsRatePercent: rounded integer percentage of income, or null if income <= 0.
+ * N1: A period's sweep entry is the leftover of the PREVIOUS period and is
+ * attributed to it; the floor belongs to the new period.
+ * Saved for a period = its floor + the sweep recorded at the next payday +
+ * manual additions - withdrawals during it (`invest` excluded).
+ * The current (open) period is flagged `isCurrent: true`.
+ * N2: Missing exchange rates mark the period row incomplete and withhold percentage
+ * if income is incomplete.
  */
 export function computeSavingsRateByPeriod(params: {
   periods: readonly PeriodInput[];
   transactions: readonly InsightsTransactionInput[];
   potEntries: readonly InsightsPotEntryInput[];
   todayIso: string;
+  homeCurrency?: string;
   maxPeriods?: number;
 }): PeriodSavingsRateRow[] {
   if (params.periods.length === 0) {
     return [];
   }
 
+  const homeCurrency = params.homeCurrency ?? "EGP";
   const maxPeriods = params.maxPeriods ?? 6;
   const { allPeriods } = buildPeriodWindows({
     periods: params.periods,
@@ -452,27 +543,66 @@ export function computeSavingsRateByPeriod(params: {
     earliestHistoryDate: null,
   });
 
-  const targetPeriods = allPeriods.slice(-maxPeriods);
+  const startIndex = Math.max(0, allPeriods.length - maxPeriods);
+  const rows: PeriodSavingsRateRow[] = [];
 
-  return targetPeriods.map((win) => {
+  for (let i = startIndex; i < allPeriods.length; i++) {
+    const win = allPeriods[i];
+    const nextPeriodId = allPeriods[i + 1]?.id ?? null;
+    const isCurrent = i === allPeriods.length - 1;
+
     let incomeBig = BigInt(0);
-    let spendingBig = BigInt(0);
+    let normalSpendingBig = BigInt(0);
+    let untrackedSpendingBig = BigInt(0);
     let savedBig = BigInt(0);
+    let incomeIncomplete = false;
+    let spendingIncomplete = false;
+    const missingPairs = new Set<string>();
 
     for (const tx of params.transactions) {
       if (tx.occurredOn < win.from || tx.occurredOn > win.to) continue;
-      if (tx.type === "income" && tx.amountHomeMinor !== null) {
-        incomeBig += BigInt(tx.amountHomeMinor);
-      } else {
-        const spend = getTransactionSpendHomeMinor(tx);
-        if (spend !== 0) {
-          spendingBig += BigInt(spend);
+      if (tx.type === "income") {
+        if (tx.amountHomeMinor === null) {
+          incomeIncomplete = true;
+          missingPairs.add(`${tx.currency}->${homeCurrency}`);
+        } else {
+          incomeBig += BigInt(tx.amountHomeMinor);
+        }
+      } else if (tx.type === "expense" || tx.type === "adjustment") {
+        if (tx.amountHomeMinor === null) {
+          spendingIncomplete = true;
+          missingPairs.add(`${tx.currency}->${homeCurrency}`);
+        } else {
+          const spend = getTransactionSpendHomeMinor(tx);
+          if (spend !== 0) {
+            const isUntracked =
+              tx.type === "adjustment" ||
+              tx.categoryId === null ||
+              tx.categoryIsSystem;
+            if (isUntracked) {
+              untrackedSpendingBig += BigInt(spend);
+            } else {
+              normalSpendingBig += BigInt(spend);
+            }
+          }
         }
       }
     }
 
+    const spendingBig =
+      normalSpendingBig +
+      (untrackedSpendingBig > BigInt(0) ? untrackedSpendingBig : BigInt(0));
+
     for (const entry of params.potEntries) {
       if (entry.kind === "invest") continue;
+      if (entry.kind === "sweep") {
+        // N1: Sweep recorded at the NEXT payday belongs to THIS (previous) period.
+        if (nextPeriodId !== null && entry.periodId === nextPeriodId) {
+          savedBig += BigInt(entry.amountMinor);
+        }
+        continue;
+      }
+      // floor, manual, withdraw belong to this period.
       const matchesPeriod =
         entry.periodId !== null
           ? entry.periodId === win.id
@@ -485,25 +615,31 @@ export function computeSavingsRateByPeriod(params: {
     const incomeMinor = toSafeInteger(incomeBig, "Period income");
     const spendingMinor = toSafeInteger(spendingBig, "Period spending");
     const savedMinor = toSafeInteger(savedBig, "Period saved");
+    const incomplete = incomeIncomplete || spendingIncomplete;
 
     const savingsRatePercent =
-      incomeBig > BigInt(0)
+      !incomeIncomplete && incomeBig > BigInt(0)
         ? toSafeInteger(
             divideRoundHalfAwayFromZero(savedBig * BigInt(100), incomeBig),
             "Savings rate percent",
           )
         : null;
 
-    return {
+    rows.push({
       periodId: win.id!,
       startDate: win.from,
       endDate: win.to,
+      isCurrent,
       incomeMinor,
       spendingMinor,
       savedMinor,
       savingsRatePercent,
-    };
-  });
+      incomplete,
+      missingRatePairs: Array.from(missingPairs).sort(),
+    });
+  }
+
+  return rows;
 }
 
 /**
@@ -563,6 +699,7 @@ export function computeNetWorthHistory(params: {
     .sort((a, b) => b.occurredOn.localeCompare(a.occurredOn));
 
   const missingCurrencies = new Set<string>();
+  const missingPairs = new Set<string>();
   const resolvedRates = new Map<
     string,
     ReturnType<typeof resolveCurrencyPairRate>
@@ -640,12 +777,18 @@ export function computeNetWorthHistory(params: {
     let creditOwedBig = BigInt(0);
 
     for (const acc of params.accounts) {
+      // N6: An account contributes nothing before its creation date.
+      if (acc.createdOn && pointDate < acc.createdOn) {
+        continue;
+      }
+
       const bal = runningBalances.get(acc.id) ?? BigInt(0);
       if (bal === BigInt(0)) continue;
 
       const rate = resolvedRates.get(acc.id);
       if (!rate) {
         missingCurrencies.add(acc.currency);
+        missingPairs.add(`${acc.currency}->${params.homeCurrency}`);
         continue;
       }
 
@@ -678,8 +821,9 @@ export function computeNetWorthHistory(params: {
 
   return {
     points: pointsDesc.reverse(),
-    incomplete: missingCurrencies.size > 0,
+    incomplete: missingPairs.size > 0,
     missingRateCurrencies: Array.from(missingCurrencies).sort(),
+    missingRatePairs: Array.from(missingPairs).sort(),
   };
 }
 
@@ -792,33 +936,61 @@ export function computeStreak(params: {
 }
 
 /**
- * B: Weekly recap — spent this week vs previous week, saved this week,
- * goal movement in days, one calm plain-language insight, and Home visibility
- * (Friday..Sunday until dismissed for that ISO week).
+ * B: Weekly recap — spent this week so far vs the same weekdays of the previous
+ * week, saved this week, goal movement in days (using unclamped true remaining
+ * at both ends before clamping), one calm plain-language insight, and Home
+ * visibility (Friday..Sunday until dismissed for that ISO week).
  */
 export function computeWeeklyRecap(params: {
   transactions: readonly InsightsTransactionInput[];
   potEntries: readonly InsightsPotEntryInput[];
   todayIso: string;
   dismissedRecapWeek: string | null;
-  goalRemainingMinor: number | null;
+  goalRemainingMinor?: number | null;
+  goalTargetMinor?: number | null;
+  goalProgressMinor?: number | null;
   averageMonthlyPotGrowthMinor: number;
   untrackedCategoryId: string | null;
+  homeCurrency?: string;
+  hasActivityThisWeek?: boolean;
 }): WeeklyRecapSummary {
+  const homeCurrency = params.homeCurrency ?? "EGP";
   const bounds = getIsoWeekBounds(params.todayIso);
   const weekStart = bounds.mondayIso;
   const weekEnd = params.todayIso;
+  // N9: Compare this week so far with the same weekdays of the previous week.
   const previousWeekStart = addCalendarDays(weekStart, -7);
-  const previousWeekEnd = addCalendarDays(weekStart, -1);
+  const previousWeekEnd = addCalendarDays(weekEnd, -7);
 
-  let spentThisBig = BigInt(0);
-  let spentPrevBig = BigInt(0);
-  let untrackedThisBig = BigInt(0);
+  let normalThisBig = BigInt(0);
+  let untrackedThisRawBig = BigInt(0);
+  let normalPrevBig = BigInt(0);
+  let untrackedPrevRawBig = BigInt(0);
+  let hasAnyTxThisWeek = false;
+  let incomplete = false;
+  const missingPairs = new Set<string>();
 
   const thisWeekByCat = new Map<string, { name: string; amount: bigint }>();
   const prevWeekByCat = new Map<string, bigint>();
 
   for (const tx of params.transactions) {
+    const inThisWeek = tx.occurredOn >= weekStart && tx.occurredOn <= weekEnd;
+    if (inThisWeek) {
+      hasAnyTxThisWeek = true;
+    }
+
+    if (tx.type !== "expense" && tx.type !== "adjustment") continue;
+
+    const inPrevWeek =
+      tx.occurredOn >= previousWeekStart && tx.occurredOn <= previousWeekEnd;
+    if (!inThisWeek && !inPrevWeek) continue;
+
+    if (tx.amountHomeMinor === null) {
+      incomplete = true;
+      missingPairs.add(`${tx.currency}->${homeCurrency}`);
+      continue;
+    }
+
     const spend = getTransactionSpendHomeMinor(tx);
     if (spend === 0) continue;
 
@@ -829,11 +1001,11 @@ export function computeWeeklyRecap(params: {
       (params.untrackedCategoryId !== null &&
         tx.categoryId === params.untrackedCategoryId);
 
-    if (tx.occurredOn >= weekStart && tx.occurredOn <= weekEnd) {
-      spentThisBig += BigInt(spend);
+    if (inThisWeek) {
       if (isUntracked) {
-        untrackedThisBig += BigInt(spend);
+        untrackedThisRawBig += BigInt(spend);
       } else {
+        normalThisBig += BigInt(spend);
         const existing = thisWeekByCat.get(tx.categoryId!);
         if (existing) {
           existing.amount += BigInt(spend);
@@ -844,25 +1016,37 @@ export function computeWeeklyRecap(params: {
           });
         }
       }
-    } else if (
-      tx.occurredOn >= previousWeekStart &&
-      tx.occurredOn <= previousWeekEnd
-    ) {
-      spentPrevBig += BigInt(spend);
-      if (!isUntracked && tx.categoryId) {
-        prevWeekByCat.set(
-          tx.categoryId,
-          (prevWeekByCat.get(tx.categoryId) ?? BigInt(0)) + BigInt(spend),
-        );
+    } else if (inPrevWeek) {
+      if (isUntracked) {
+        untrackedPrevRawBig += BigInt(spend);
+      } else {
+        normalPrevBig += BigInt(spend);
+        if (tx.categoryId) {
+          prevWeekByCat.set(
+            tx.categoryId,
+            (prevWeekByCat.get(tx.categoryId) ?? BigInt(0)) + BigInt(spend),
+          );
+        }
       }
     }
   }
 
+  // N7: Floor Untracked at zero within each window independently so recap matches categories.
+  const untrackedThisBig =
+    untrackedThisRawBig > BigInt(0) ? untrackedThisRawBig : BigInt(0);
+  const untrackedPrevBig =
+    untrackedPrevRawBig > BigInt(0) ? untrackedPrevRawBig : BigInt(0);
+  const spentThisBig = normalThisBig + untrackedThisBig;
+  const spentPrevBig = normalPrevBig + untrackedPrevBig;
+
   let savedThisBig = BigInt(0);
+  let hasAnyPotThisWeek = false;
   for (const entry of params.potEntries) {
-    if (entry.kind === "invest") continue;
     if (entry.occurredOn >= weekStart && entry.occurredOn <= weekEnd) {
-      savedThisBig += BigInt(entry.amountMinor);
+      hasAnyPotThisWeek = true;
+      if (entry.kind !== "invest") {
+        savedThisBig += BigInt(entry.amountMinor);
+      }
     }
   }
 
@@ -871,83 +1055,111 @@ export function computeWeeklyRecap(params: {
     spentPrevBig,
     "Previous weekly spend",
   );
-  const spentDeltaMinor = spentThisWeekMinor - spentPreviousWeekMinor;
+  const spentDeltaMinor = incomplete
+    ? null
+    : spentThisWeekMinor - spentPreviousWeekMinor;
   const savedThisWeekMinor = toSafeInteger(savedThisBig, "Weekly saved");
 
-  // Goal movement in days: compare projected finish now vs before this week's net pot change.
+  // N9: Goal movement uses the true remaining amount at both ends before clamping.
   let goalMovementDays: number | null = null;
+  let trueRemNowBig: bigint | null = null;
   if (
-    params.goalRemainingMinor !== null &&
-    params.averageMonthlyPotGrowthMinor > 0
+    params.goalTargetMinor !== undefined &&
+    params.goalTargetMinor !== null &&
+    params.goalProgressMinor !== undefined &&
+    params.goalProgressMinor !== null
   ) {
+    trueRemNowBig =
+      BigInt(params.goalTargetMinor) - BigInt(params.goalProgressMinor);
+  } else if (
+    params.goalRemainingMinor !== undefined &&
+    params.goalRemainingMinor !== null
+  ) {
+    trueRemNowBig = BigInt(params.goalRemainingMinor);
+  }
+
+  if (trueRemNowBig !== null && params.averageMonthlyPotGrowthMinor > 0) {
     const growthBig = BigInt(params.averageMonthlyPotGrowthMinor);
-    const remNowBig = BigInt(Math.max(0, params.goalRemainingMinor));
-    const remBeforeBig =
-      remNowBig + savedThisBig > BigInt(0)
-        ? remNowBig + savedThisBig
-        : BigInt(0);
-    const daysNow = ceilDivBigInt(remNowBig * BigInt(30), growthBig);
-    const daysBefore = ceilDivBigInt(remBeforeBig * BigInt(30), growthBig);
+    const remNowClamped =
+      trueRemNowBig > BigInt(0) ? trueRemNowBig : BigInt(0);
+    const trueRemBeforeBig = trueRemNowBig + savedThisBig;
+    const remBeforeClamped =
+      trueRemBeforeBig > BigInt(0) ? trueRemBeforeBig : BigInt(0);
+    const daysNow = ceilDivBigInt(remNowClamped * BigInt(30), growthBig);
+    const daysBefore = ceilDivBigInt(remBeforeClamped * BigInt(30), growthBig);
     goalMovementDays = toSafeInteger(
       daysBefore - daysNow,
       "Goal movement days",
     );
   }
 
-  // Pick one calm, plain-language insight by deterministic priority.
-  let insight: WeeklyRecapInsight = { kind: "steady" };
+  // Pick one calm, plain-language insight by deterministic priority (withheld when incomplete).
+  const hasAnyActivity =
+    Boolean(params.hasActivityThisWeek) ||
+    hasAnyTxThisWeek ||
+    hasAnyPotThisWeek;
 
-  if (spentThisWeekMinor <= 0 && savedThisWeekMinor === 0) {
-    insight = { kind: "no_activity" };
-  } else {
-    const untrackedPct =
-      spentThisBig > BigInt(0) && untrackedThisBig > BigInt(0)
-        ? toSafeInteger(
-            divideRoundHalfAwayFromZero(
-              untrackedThisBig * BigInt(100),
-              spentThisBig,
-            ),
-            "Untracked share",
-          )
-        : 0;
+  let insight: WeeklyRecapInsight | null = null;
 
-    if (untrackedPct >= 25) {
-      insight = { kind: "untracked_high", untrackedPercent: untrackedPct };
+  if (!incomplete) {
+    if (!hasAnyActivity) {
+      insight = { kind: "no_activity" };
+    } else if (spentThisWeekMinor <= 0) {
+      insight = { kind: "no_spending" };
     } else {
-      let biggestIncrease: { name: string; delta: bigint } | null = null;
-      for (const [catId, info] of thisWeekByCat.entries()) {
-        const prevAmt = prevWeekByCat.get(catId) ?? BigInt(0);
-        const delta = info.amount - prevAmt;
-        if (delta > BigInt(0)) {
-          if (!biggestIncrease || delta > biggestIncrease.delta) {
-            biggestIncrease = { name: info.name, delta };
+      insight = { kind: "steady" };
+      const untrackedPct =
+        spentThisBig > BigInt(0) && untrackedThisBig > BigInt(0)
+          ? toSafeInteger(
+              divideRoundHalfAwayFromZero(
+                untrackedThisBig * BigInt(100),
+                spentThisBig,
+              ),
+              "Untracked share",
+            )
+          : 0;
+
+      if (untrackedPct >= 25) {
+        insight = { kind: "untracked_high", untrackedPercent: untrackedPct };
+      } else {
+        let biggestIncrease: { name: string; delta: bigint } | null = null;
+        for (const [catId, info] of thisWeekByCat.entries()) {
+          const prevAmt = prevWeekByCat.get(catId) ?? BigInt(0);
+          const delta = info.amount - prevAmt;
+          if (delta > BigInt(0)) {
+            if (!biggestIncrease || delta > biggestIncrease.delta) {
+              biggestIncrease = { name: info.name, delta };
+            }
           }
         }
-      }
 
-      if (
-        biggestIncrease &&
-        spentThisBig > BigInt(0) &&
-        biggestIncrease.delta * BigInt(100) >= spentThisBig * BigInt(10)
-      ) {
-        insight = {
-          kind: "category_increase",
-          categoryName: biggestIncrease.name,
-          deltaMinor: toSafeInteger(biggestIncrease.delta, "Category increase"),
-        };
-      } else if (
-        spentPreviousWeekMinor > 0 &&
-        spentThisWeekMinor < spentPreviousWeekMinor
-      ) {
-        insight = {
-          kind: "spending_lower",
-          savedDiffMinor: spentPreviousWeekMinor - spentThisWeekMinor,
-        };
-      } else if (savedThisWeekMinor > 0) {
-        insight = {
-          kind: "saved_this_week",
-          savedMinor: savedThisWeekMinor,
-        };
+        if (
+          biggestIncrease &&
+          spentThisBig > BigInt(0) &&
+          biggestIncrease.delta * BigInt(100) >= spentThisBig * BigInt(10)
+        ) {
+          insight = {
+            kind: "category_increase",
+            categoryName: biggestIncrease.name,
+            deltaMinor: toSafeInteger(
+              biggestIncrease.delta,
+              "Category increase",
+            ),
+          };
+        } else if (
+          spentPreviousWeekMinor > 0 &&
+          spentThisWeekMinor < spentPreviousWeekMinor
+        ) {
+          insight = {
+            kind: "spending_lower",
+            savedDiffMinor: spentPreviousWeekMinor - spentThisWeekMinor,
+          };
+        } else if (savedThisWeekMinor > 0) {
+          insight = {
+            kind: "saved_this_week",
+            savedMinor: savedThisWeekMinor,
+          };
+        }
       }
     }
   }
@@ -967,6 +1179,8 @@ export function computeWeeklyRecap(params: {
     savedThisWeekMinor,
     goalMovementDays,
     insight,
+    incomplete,
+    missingRatePairs: Array.from(missingPairs).sort(),
     showOnHome,
   };
 }
@@ -982,6 +1196,35 @@ export function selectPendingMilestone<T extends number>(params: {
   let chosen: T | null = null;
   for (const threshold of params.thresholds) {
     if (threshold <= params.value && threshold > params.lastCelebrated) {
+      if (chosen === null || threshold > chosen) {
+        chosen = threshold;
+      }
+    }
+  }
+  return chosen;
+}
+
+/**
+ * N10: Selects the highest uncelebrated goal milestone using exact integer
+ * progress comparison (`progress * 100 >= target * threshold`), so 9950 of
+ * 10000 never rounds up to 100%.
+ */
+export function selectPendingGoalMilestone(params: {
+  progressMinor: number;
+  targetAmountMinor: number;
+  lastCelebrated: number;
+}): (typeof GOAL_MILESTONES)[number] | null {
+  if (params.targetAmountMinor <= 0 || params.progressMinor <= 0) {
+    return null;
+  }
+  const progressScaled = BigInt(params.progressMinor) * BigInt(100);
+  const targetBig = BigInt(params.targetAmountMinor);
+  let chosen: (typeof GOAL_MILESTONES)[number] | null = null;
+  for (const threshold of GOAL_MILESTONES) {
+    if (
+      threshold > params.lastCelebrated &&
+      progressScaled >= targetBig * BigInt(threshold)
+    ) {
       if (chosen === null || threshold > chosen) {
         chosen = threshold;
       }

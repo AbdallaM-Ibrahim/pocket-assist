@@ -15,6 +15,7 @@ import {
 } from "@/components/ui/card";
 import { useOfflineQueue } from "@/components/offline-provider";
 import { authClient } from "@/lib/auth-client";
+import { broadcastSessionEvent } from "@/lib/offline-store";
 
 const emptySubscribe = () => () => {};
 
@@ -50,10 +51,18 @@ export function MoreSettings({
     }
     setSigningOut(true);
     try {
-      await clearUserOfflineData();
+      // O4: Sign out first; if sign-out fails nothing is deleted.
       const result = await authClient.signOut();
       if (result?.error) {
         setSignOutError(t("signOutError"));
+        return;
+      }
+      broadcastSessionEvent({ type: "sign_out", userId: null });
+      // O4: Clear local cache and queue only after sign-out succeeds; surface cleanup failures.
+      try {
+        await clearUserOfflineData();
+      } catch {
+        setSignOutError(tOffline("signOutCleanupError"));
         return;
       }
       router.replace("/sign-in");

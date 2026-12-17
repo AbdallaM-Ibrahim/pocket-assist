@@ -45,6 +45,7 @@ export interface TransactionWithDetails extends TransactionRow {
 export interface ListTransactionsFilter {
   accountId?: string;
   categoryId?: string;
+  untracked?: boolean;
   type?: TransactionType;
   from?: string;
   to?: string;
@@ -228,7 +229,35 @@ export async function listTransactions(
       conditions.push(matchAccount);
     }
   }
-  if (filter.categoryId) {
+  if (filter.untracked) {
+    // N7: Same Untracked predicate as Insights: Untracked category OR no category (expense), plus adjustments.
+    const [untrackedCat] = await db
+      .select({ id: category.id })
+      .from(category)
+      .where(
+        and(
+          eq(category.userId, userId),
+          eq(category.isSystem, true),
+          eq(category.kind, "expense"),
+        ),
+      )
+      .limit(1);
+
+    const expenseUntrackedCond = untrackedCat
+      ? or(
+          isNull(transaction.categoryId),
+          eq(transaction.categoryId, untrackedCat.id),
+        )
+      : isNull(transaction.categoryId);
+
+    const untrackedCond = or(
+      eq(transaction.type, "adjustment"),
+      and(eq(transaction.type, "expense"), expenseUntrackedCond),
+    );
+    if (untrackedCond) {
+      conditions.push(untrackedCond);
+    }
+  } else if (filter.categoryId) {
     conditions.push(eq(transaction.categoryId, filter.categoryId));
   }
   if (filter.type) {
@@ -853,9 +882,10 @@ export async function updateTransaction(
       }
 
       const nextType = input.type ?? existing.type;
+      const nextOccurredOn = input.occurredOn ?? existing.occurredOn;
 
-      // Check if this transaction is the salary transaction of a period (I1).
-      if (nextType !== "income") {
+      // Check if this transaction is the salary transaction of a period (I1, N5).
+      if (nextType !== "income" || nextOccurredOn !== existing.occurredOn) {
         const [linkedPeriod] = await tx
           .select({ id: period.id })
           .from(period)
@@ -867,12 +897,21 @@ export async function updateTransaction(
           )
           .limit(1);
         if (linkedPeriod) {
+          if (nextType !== "income") {
+            return {
+              ok: false as const,
+              status: 409,
+              code: "SALARY_TRANSACTION_TYPE_LOCKED",
+              error:
+                "The salary transaction that started a period must remain an income transaction",
+            };
+          }
           return {
             ok: false as const,
             status: 409,
-            code: "SALARY_TRANSACTION_TYPE_LOCKED",
+            code: "SALARY_TRANSACTION_DATE_LOCKED",
             error:
-              "The salary transaction that started a period must remain an income transaction",
+              "The date of a salary transaction that started a period cannot be changed",
           };
         }
       }

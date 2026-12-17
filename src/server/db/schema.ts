@@ -348,6 +348,9 @@ export const period = pgTable(
     })
       .notNull()
       .default(0),
+    safeToSpendAfterIncomplete: boolean("safe_to_spend_after_incomplete")
+      .notNull()
+      .default(false),
     sweepSkippedIncomplete: boolean("sweep_skipped_incomplete")
       .notNull()
       .default(false),
@@ -366,6 +369,10 @@ export const period = pgTable(
       table.userId,
       table.startDate,
       table.createdAt,
+    ),
+    uniqueIndex("periods_user_start_date_uidx").on(
+      table.userId,
+      table.startDate,
     ),
     uniqueIndex("periods_user_salary_tx_uidx")
       .on(table.userId, table.salaryTransactionId)

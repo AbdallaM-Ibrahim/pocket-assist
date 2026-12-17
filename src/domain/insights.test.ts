@@ -8,6 +8,7 @@ import {
   computeStreak,
   computeWeeklyRecap,
   GOAL_MILESTONES,
+  selectPendingGoalMilestone,
   selectPendingMilestone,
   STREAK_MILESTONES,
   type InsightsTransactionInput,
@@ -191,10 +192,68 @@ describe("computeCategorySpending", () => {
     expect(result.previousPeriodCount).toBe(0);
     expect(result.rows[0].previousAverageMinor).toBeNull();
   });
+
+  it("nets positive corrections against Untracked floored at zero and includes previous-only categories (N7)", () => {
+    const periods = [
+      { id: "p1", startDate: "2026-01-01" },
+      { id: "p2", startDate: "2026-02-01" },
+    ];
+    const result = computeCategorySpending({
+      transactions: [
+        // Period 1: Dining 4000 (not spent in period 2)
+        makeTx({
+          id: "t-prev",
+          occurredOn: "2026-01-10",
+          amountMinor: 4000,
+          categoryId: "cat-dining",
+          categoryName: "Dining",
+        }),
+        // Period 2: Food 5000, Untracked expense 1000, positive adjustment +3000 on debit (-3000 spend) -> nets to -2000 -> floored at 0
+        makeTx({ id: "t-food", occurredOn: "2026-02-05", amountMinor: 5000 }),
+        makeTx({
+          id: "t-u1",
+          occurredOn: "2026-02-06",
+          amountMinor: 1000,
+          categoryId: "cat-u",
+          categoryName: "Untracked",
+          categoryIsSystem: true,
+        }),
+        makeTx({
+          id: "t-adj",
+          occurredOn: "2026-02-07",
+          type: "adjustment",
+          amountMinor: 3000,
+          amountHomeMinor: 3000,
+          categoryId: "cat-u",
+          categoryName: "Untracked",
+          categoryIsSystem: true,
+        }),
+      ],
+      periods,
+      todayIso: "2026-02-15",
+      earliestHistoryDate: "2026-01-10",
+      untrackedCategoryId: "cat-u",
+      homeCurrency: "EGP",
+    });
+
+    expect(result.totalSpentMinor).toBe(5000);
+    // Dining (previous-only) must appear with currentMinor 0, prev avg 4000, delta -4000 (-100%)
+    const dining = result.rows.find((r) => r.categoryId === "cat-dining");
+    expect(dining).toMatchObject({
+      currentMinor: 0,
+      sharePercent: 0,
+      previousAverageMinor: 4000,
+      deltaMinor: -4000,
+      deltaPercent: -100,
+    });
+    // Untracked floored at 0 and not in previous -> omitted
+    expect(result.rows.find((r) => r.isUntracked)).toBeUndefined();
+  });
 });
 
 describe("computeSavingsRateByPeriod", () => {
-  it("computes income, spending, saved (excluding invest), and savings rate % for up to 6 periods", () => {
+  it("attributes sweep to previous period, floor to new period, excludes invest, and marks current in progress (N1)", () => {
+    // N1 exact case: two periods, income 10000 each, floor 2000 each, sweep 15400 at second payday -> 174% then 20%
     const periods = [
       { id: "p1", startDate: "2026-01-01" },
       { id: "p2", startDate: "2026-02-01" },
@@ -204,29 +263,25 @@ describe("computeSavingsRateByPeriod", () => {
         id: "inc1",
         type: "income",
         occurredOn: "2026-01-01",
-        amountMinor: 100000,
+        amountMinor: 10000,
         categoryId: "cat-sal",
         categoryName: "Salary",
       }),
-      makeTx({ id: "exp1", occurredOn: "2026-01-10", amountMinor: 60000 }),
       makeTx({
         id: "inc2",
         type: "income",
         occurredOn: "2026-02-01",
-        amountMinor: 100000,
+        amountMinor: 10000,
         categoryId: "cat-sal",
         categoryName: "Salary",
       }),
-      makeTx({ id: "exp2", occurredOn: "2026-02-10", amountMinor: 50000 }),
     ];
     const potEntries = [
-      { id: "pe1", kind: "floor" as const, amountMinor: 20000, occurredOn: "2026-01-01", periodId: "p1" },
-      { id: "pe2", kind: "manual" as const, amountMinor: 5000, occurredOn: "2026-01-15", periodId: null },
-      { id: "pe3", kind: "withdraw" as const, amountMinor: -3000, occurredOn: "2026-01-20", periodId: null },
-      // Invest must NOT reduce saved!
-      { id: "pe4", kind: "invest" as const, amountMinor: -10000, occurredOn: "2026-01-25", periodId: null },
-      { id: "pe5", kind: "sweep" as const, amountMinor: 8000, occurredOn: "2026-02-01", periodId: "p2" },
-      { id: "pe6", kind: "floor" as const, amountMinor: 20000, occurredOn: "2026-02-01", periodId: "p2" },
+      { id: "pe1", kind: "floor" as const, amountMinor: 2000, occurredOn: "2026-01-01", periodId: "p1" },
+      // Invest must NOT change saved!
+      { id: "pe-inv", kind: "invest" as const, amountMinor: -1000, occurredOn: "2026-01-15", periodId: null },
+      { id: "pe2", kind: "sweep" as const, amountMinor: 15400, occurredOn: "2026-02-01", periodId: "p2" },
+      { id: "pe3", kind: "floor" as const, amountMinor: 2000, occurredOn: "2026-02-01", periodId: "p2" },
     ];
 
     const rows = computeSavingsRateByPeriod({
@@ -234,6 +289,7 @@ describe("computeSavingsRateByPeriod", () => {
       transactions,
       potEntries,
       todayIso: "2026-02-20",
+      homeCurrency: "EGP",
     });
 
     expect(rows).toEqual([
@@ -241,19 +297,25 @@ describe("computeSavingsRateByPeriod", () => {
         periodId: "p1",
         startDate: "2026-01-01",
         endDate: "2026-01-31",
-        incomeMinor: 100000,
-        spendingMinor: 60000,
-        savedMinor: 22000, // 20000 + 5000 - 3000 (invest excluded)
-        savingsRatePercent: 22,
+        isCurrent: false,
+        incomeMinor: 10000,
+        spendingMinor: 0,
+        savedMinor: 17400, // 2000 floor + 15400 sweep at next payday
+        savingsRatePercent: 174,
+        incomplete: false,
+        missingRatePairs: [],
       },
       {
         periodId: "p2",
         startDate: "2026-02-01",
         endDate: "2026-02-20",
-        incomeMinor: 100000,
-        spendingMinor: 50000,
-        savedMinor: 28000, // 8000 + 20000
-        savingsRatePercent: 28,
+        isCurrent: true,
+        incomeMinor: 10000,
+        spendingMinor: 0,
+        savedMinor: 2000, // floor only so far
+        savingsRatePercent: 20,
+        incomplete: false,
+        missingRatePairs: [],
       },
     ]);
   });
@@ -339,6 +401,77 @@ describe("computeNetWorthHistory", () => {
         creditOwedMinor: 10000,
         investedMinor: 20000,
         netWorthMinor: 180000,
+      },
+    ]);
+  });
+
+  it("excludes accounts before their creation date (N6 mid-history account)", () => {
+    // N6 exact case:
+    // Opening bank 20000 (created Jan 1), expense 1000 in Jan -> bank balance = 19000
+    // Archived cash 700 (created Jan 1)
+    // USD wallet opened in February (created Feb 5) with opening balance 100 USD at rate 50 (= 5000 EGP)
+    // January month-end MUST be 19700 (19000 + 700), February = 24700 (19000 + 700 + 5000).
+    const history = computeNetWorthHistory({
+      accounts: [
+        {
+          id: "bank",
+          type: "debit",
+          currency: "EGP",
+          balanceMinor: 19000,
+          customRateToHome: null,
+          createdOn: "2026-01-01",
+        },
+        {
+          id: "cash-arch",
+          type: "cash",
+          currency: "EGP",
+          balanceMinor: 700,
+          customRateToHome: null,
+          createdOn: "2026-01-01",
+        },
+        {
+          id: "usd-wallet",
+          type: "wallet",
+          currency: "USD",
+          balanceMinor: 100,
+          customRateToHome: "50",
+          createdOn: "2026-02-05",
+        },
+      ],
+      transactions: [
+        {
+          accountId: "bank",
+          type: "expense",
+          amountMinor: 1000,
+          occurredOn: "2026-01-15",
+          destinationAccountId: null,
+          destinationAmountMinor: null,
+        },
+      ],
+      potEntries: [],
+      homeCurrency: "EGP",
+      dailyRates: [{ base: "USD", quote: "EGP", rate: "50" }],
+      todayIso: "2026-02-20",
+      earliestHistoryDate: "2026-01-01",
+    });
+
+    expect(history.incomplete).toBe(false);
+    expect(history.points).toEqual([
+      {
+        date: "2026-01-31",
+        monthKey: "2026-01",
+        assetsMinor: 19700,
+        creditOwedMinor: 0,
+        investedMinor: 0,
+        netWorthMinor: 19700,
+      },
+      {
+        date: "2026-02-20",
+        monthKey: "2026-02",
+        assetsMinor: 24700,
+        creditOwedMinor: 0,
+        investedMinor: 0,
+        netWorthMinor: 24700,
       },
     ]);
   });
@@ -504,9 +637,98 @@ describe("computeWeeklyRecap", () => {
       untrackedPercent: 40,
     });
   });
+
+  it("compares same weekdays of previous week, handles income/savings-only weeks, and computes true unclamped goal movement (N9)", () => {
+    // 2026-03-18 is Wednesday of W12 (Mon 2026-03-16 .. Wed 2026-03-18).
+    // Previous week same weekdays: Mon 2026-03-09 .. Wed 2026-03-11 (Thu 2026-03-12 must be excluded!).
+    const recap = computeWeeklyRecap({
+      transactions: [
+        makeTx({ id: "prev-tue", occurredOn: "2026-03-10", amountMinor: 2000 }),
+        makeTx({ id: "prev-thu", occurredOn: "2026-03-12", amountMinor: 9000 }),
+        // Income-only this week
+        makeTx({
+          id: "inc-this",
+          type: "income",
+          occurredOn: "2026-03-17",
+          amountMinor: 50000,
+          categoryId: "cat-sal",
+          categoryName: "Salary",
+        }),
+      ],
+      potEntries: [
+        // N9 goal movement case: target 1000, progress before = 990, deposit 300 -> progress now = 1290
+        { id: "p-dep", kind: "manual", amountMinor: 300, occurredOn: "2026-03-17", periodId: null },
+      ],
+      todayIso: "2026-03-18",
+      dismissedRecapWeek: null,
+      goalTargetMinor: 1000,
+      goalProgressMinor: 1290,
+      averageMonthlyPotGrowthMinor: 300,
+      untrackedCategoryId: "cat-u",
+      homeCurrency: "EGP",
+    });
+
+    expect(recap.previousWeekStart).toBe("2026-03-09");
+    expect(recap.previousWeekEnd).toBe("2026-03-11");
+    expect(recap.spentPreviousWeekMinor).toBe(2000); // Thu 9000 excluded!
+    expect(recap.spentThisWeekMinor).toBe(0);
+    expect(recap.insight).toEqual({ kind: "no_spending" });
+    // True remaining before = 1000 - 990 = 10 -> ceil(10*30/300) = 1 day; now = 0 -> movement = 1 day (not 30!)
+    expect(recap.goalMovementDays).toBe(1);
+  });
+
+  it("marks recap incomplete and withholds delta and insight when a rate is missing (N2)", () => {
+    const recap = computeWeeklyRecap({
+      transactions: [
+        makeTx({
+          id: "usd-missing",
+          occurredOn: "2026-03-17",
+          currency: "USD",
+          amountMinor: 5000,
+          amountHomeMinor: null,
+        }),
+      ],
+      potEntries: [],
+      todayIso: "2026-03-20",
+      dismissedRecapWeek: null,
+      goalRemainingMinor: null,
+      averageMonthlyPotGrowthMinor: 0,
+      untrackedCategoryId: "cat-u",
+      homeCurrency: "EGP",
+    });
+
+    expect(recap.incomplete).toBe(true);
+    expect(recap.missingRatePairs).toEqual(["USD->EGP"]);
+    expect(recap.spentDeltaMinor).toBeNull();
+    expect(recap.insight).toBeNull();
+  });
 });
 
-describe("selectPendingMilestone", () => {
+describe("selectPendingMilestone & selectPendingGoalMilestone (N10)", () => {
+  it("compares exact goal progress without rounding (9950 of 10000 is not 100%) and picks highest crossed", () => {
+    expect(
+      selectPendingGoalMilestone({
+        progressMinor: 9950,
+        targetAmountMinor: 10000,
+        lastCelebrated: 75,
+      }),
+    ).toBeNull();
+    expect(
+      selectPendingGoalMilestone({
+        progressMinor: 9950,
+        targetAmountMinor: 10000,
+        lastCelebrated: 0,
+      }),
+    ).toBe(75);
+    expect(
+      selectPendingGoalMilestone({
+        progressMinor: 10000,
+        targetAmountMinor: 10000,
+        lastCelebrated: 75,
+      }),
+    ).toBe(100);
+  });
+
   it("selects highest uncelebrated goal and streak milestones", () => {
     expect(
       selectPendingMilestone({

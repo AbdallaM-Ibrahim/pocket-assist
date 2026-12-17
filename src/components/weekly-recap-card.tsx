@@ -4,6 +4,7 @@ import { Flame, X } from "lucide-react";
 import { useTranslations } from "next-intl";
 import { useState } from "react";
 import { Amount } from "@/components/amount";
+import { useHideAmounts } from "@/components/hide-amounts-provider";
 import { Button } from "@/components/ui/button";
 import {
   Card,
@@ -30,6 +31,7 @@ export function WeeklyRecapCard({
   onDismissed,
 }: WeeklyRecapCardProps) {
   const t = useTranslations("insights");
+  const { hideAmounts } = useHideAmounts();
   const [dismissed, setDismissed] = useState(false);
 
   if (dismissible && dismissed) {
@@ -47,9 +49,24 @@ export function WeeklyRecapCard({
   }
 
   const renderInsight = () => {
+    if (recap.incomplete || recap.insight === null) {
+      return t("recapInsightIncomplete", {
+        pairs: recap.missingRatePairs.join(", "),
+      });
+    }
+    if (
+      hideAmounts &&
+      recap.insight.kind !== "no_activity" &&
+      recap.insight.kind !== "no_spending" &&
+      recap.insight.kind !== "steady"
+    ) {
+      return t("hiddenRecapPlaceholder");
+    }
     switch (recap.insight.kind) {
       case "no_activity":
         return t("recapInsightNoActivity");
+      case "no_spending":
+        return t("recapInsightNoSpending");
       case "untracked_high":
         return t("recapInsightUntrackedHigh", {
           percent: recap.insight.untrackedPercent,
@@ -113,16 +130,18 @@ export function WeeklyRecapCard({
                 currency={homeCurrency}
               />
             </p>
-            <p className="mt-0.5 text-xs text-muted-foreground">
-              {t.rich("recapVsLastWeek", {
-                amount: () => (
-                  <Amount
-                    minorUnits={recap.spentPreviousWeekMinor}
-                    currency={homeCurrency}
-                  />
-                ),
-              })}
-            </p>
+            {!recap.incomplete ? (
+              <p className="mt-0.5 text-xs text-muted-foreground">
+                {t.rich("recapVsLastWeek", {
+                  amount: () => (
+                    <Amount
+                      minorUnits={recap.spentPreviousWeekMinor}
+                      currency={homeCurrency}
+                    />
+                  ),
+                })}
+              </p>
+            ) : null}
           </div>
 
           <div className="rounded-lg border border-border bg-muted/30 p-3">
@@ -135,7 +154,7 @@ export function WeeklyRecapCard({
                 currency={homeCurrency}
               />
             </p>
-            {recap.goalMovementDays !== null ? (
+            {recap.goalMovementDays !== null && !hideAmounts ? (
               <p className="mt-0.5 text-xs text-muted-foreground">
                 {recap.goalMovementDays > 0
                   ? t("recapGoalMovedEarlier", { days: recap.goalMovementDays })

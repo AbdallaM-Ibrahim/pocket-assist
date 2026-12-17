@@ -29,11 +29,16 @@ export default async function ActivityPage({
   const sp = await searchParams;
   const rawCategoryId =
     typeof sp.categoryId === "string" ? sp.categoryId : undefined;
+  const rawUntracked =
+    typeof sp.untracked === "string" ? sp.untracked : undefined;
   const rawFrom = typeof sp.from === "string" ? sp.from : undefined;
   const rawTo = typeof sp.to === "string" ? sp.to : undefined;
 
+  const initialUntracked = rawUntracked === "1" || rawUntracked === "true";
   const initialCategoryId =
-    rawCategoryId && uuidSchema.safeParse(rawCategoryId).success
+    !initialUntracked &&
+    rawCategoryId &&
+    uuidSchema.safeParse(rawCategoryId).success
       ? rawCategoryId
       : "";
   const initialFrom = rawFrom && isBoundedIsoDate(rawFrom) ? rawFrom : "";
@@ -50,6 +55,7 @@ export default async function ActivityPage({
     listTransactions(user.id, {
       limit: 30,
       categoryId: initialCategoryId || undefined,
+      untracked: initialUntracked,
       from: initialFrom || undefined,
       to: initialTo || undefined,
     }),
@@ -78,6 +84,7 @@ export default async function ActivityPage({
         homeCurrency={settings.homeCurrency}
         todayIso={getTodayInTimeZone(settings.timezone)}
         initialCategoryId={initialCategoryId}
+        initialUntracked={initialUntracked}
         initialFrom={initialFrom}
         initialTo={initialTo}
       />

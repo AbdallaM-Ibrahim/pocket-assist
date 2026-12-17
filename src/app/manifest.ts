@@ -1,11 +1,11 @@
 import type { MetadataRoute } from "next";
+import enMessages from "../../messages/en.json";
 
 export default function manifest(): MetadataRoute.Manifest {
   return {
-    name: "Pocket Assist",
-    short_name: "Pocket Assist",
-    description:
-      "Calm personal money tracker built around what is safe to spend.",
+    name: enMessages.app.name,
+    short_name: enMessages.app.name,
+    description: enMessages.app.description,
     start_url: "/",
     display: "standalone",
     background_color: "#16171d",

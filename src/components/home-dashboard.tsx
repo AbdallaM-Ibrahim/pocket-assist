@@ -2,11 +2,13 @@
 
 import { Flame } from "lucide-react";
 import Link from "next/link";
-import { useTranslations } from "next-intl";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useLocale, useTranslations } from "next-intl";
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { Amount } from "@/components/amount";
 import { CelebrationBanner } from "@/components/celebration-banner";
+import { useHideAmounts } from "@/components/hide-amounts-provider";
 import { HomeUpcoming } from "@/components/home-upcoming";
+import { useOfflineQueue } from "@/components/offline-provider";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { ModalDialog } from "@/components/ui/modal-dialog";
@@ -15,7 +17,7 @@ import type { StreakSummary, WeeklyRecapSummary } from "@/domain/insights";
 import type {
   ApiAccountOption,
   ApiCelebrationsState,
-  ApiInsightsData,
+  ApiHomeRetentionData,
   ApiPlanSummary,
   ApiRate,
   ApiUpcomingItem,
@@ -43,8 +45,14 @@ export function HomeDashboard({
   initialCelebrations,
 }: HomeDashboardProps) {
   const t = useTranslations("home");
+  const tInsights = useTranslations("insights");
+  const locale = useLocale();
+  const { hideAmounts } = useHideAmounts();
+  const { isOnline } = useOfflineQueue();
+  const offlineActionNoteId = useId();
 
   const [plan, setPlan] = useState<ApiPlanSummary>(initialPlan);
+  const [loadedAt, setLoadedAt] = useState<Date>(() => new Date());
   const [weeklyRecap, setWeeklyRecap] =
     useState<WeeklyRecapSummary>(initialWeeklyRecap);
   const [streak, setStreak] = useState<StreakSummary>(initialStreak);
@@ -53,26 +61,38 @@ export function HomeDashboard({
   const [breakdownOpen, setBreakdownOpen] = useState(false);
   const abortRef = useRef<AbortController | null>(null);
 
+  const formattedLoadedTime = useMemo(
+    () =>
+      new Intl.DateTimeFormat(locale, {
+        hour: "numeric",
+        minute: "2-digit",
+      }).format(loadedAt),
+    [loadedAt, locale],
+  );
+
   const reloadPlan = useCallback(async () => {
     abortRef.current?.abort();
     const controller = new AbortController();
     abortRef.current = controller;
     try {
-      const [planRes, insightsRes] = await Promise.all([
+      const [planRes, retentionRes] = await Promise.all([
         fetch("/api/v1/plan", { signal: controller.signal }),
-        fetch("/api/v1/insights", { signal: controller.signal }),
+        fetch("/api/v1/insights?scope=home", { signal: controller.signal }),
       ]);
       if (controller.signal.aborted) return;
       if (planRes.ok) {
         const data = (await planRes.json()) as ApiPlanSummary;
-        if (!controller.signal.aborted) setPlan(data);
-      }
-      if (insightsRes.ok) {
-        const ins = (await insightsRes.json()) as ApiInsightsData;
         if (!controller.signal.aborted) {
-          setWeeklyRecap(ins.weeklyRecap);
-          setStreak(ins.streak);
-          setCelebrations(ins.celebrations);
+          setPlan(data);
+          setLoadedAt(new Date());
+        }
+      }
+      if (retentionRes.ok) {
+        const ret = (await retentionRes.json()) as ApiHomeRetentionData;
+        if (!controller.signal.aborted) {
+          setWeeklyRecap(ret.weeklyRecap);
+          setStreak(ret.streak);
+          setCelebrations(ret.celebrations);
         }
       }
     } catch (err) {
@@ -107,9 +127,19 @@ export function HomeDashboard({
       {/* Hero Safe-to-Spend */}
       <section className="space-y-4">
         <div className="space-y-1.5">
-          <p className="text-sm font-medium text-muted-foreground">
-            {t("safeToSpendLabel")}
-          </p>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <p className="text-sm font-medium text-muted-foreground">
+              {t("safeToSpendLabel")}
+            </p>
+            {!isOnline ? (
+              <p
+                role="status"
+                className="text-xs font-medium text-muted-foreground"
+              >
+                {t("offlineAsOf", { time: formattedLoadedTime })}
+              </p>
+            ) : null}
+          </div>
           <div
             className={cn(
               "text-5xl font-semibold tracking-tight sm:text-6xl",
@@ -171,12 +201,6 @@ export function HomeDashboard({
           )}
         </div>
 
-        {/* Milestone celebration banner (goal 25/50/75/100%, streak 4/12/26/52w) */}
-        <CelebrationBanner
-          celebrations={celebrations}
-          onDismissed={() => void reloadPlan()}
-        />
-
         {/* Weekly recap card (Friday..Sunday until dismissed for the week) */}
         {weeklyRecap.showOnHome ? (
           <WeeklyRecapCard
@@ -233,9 +257,29 @@ export function HomeDashboard({
                   })}
                 </p>
               </div>
-              <Button asChild size="sm" variant="outline">
-                <Link href="/catch-up">{t("catchUpAction")}</Link>
-              </Button>
+              {!isOnline ? (
+                <div className="flex flex-col items-end gap-1">
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    disabled
+                    aria-describedby={offlineActionNoteId}
+                  >
+                    {t("catchUpAction")}
+                  </Button>
+                  <span
+                    id={offlineActionNoteId}
+                    className="text-[11px] text-muted-foreground"
+                  >
+                    {t("offlineActionDisabled")}
+                  </span>
+                </div>
+              ) : (
+                <Button asChild size="sm" variant="outline">
+                  <Link href="/catch-up">{t("catchUpAction")}</Link>
+                </Button>
+              )}
             </CardContent>
           </Card>
         ) : null}
@@ -287,15 +331,29 @@ export function HomeDashboard({
             </span>
           </div>
           <div className="mt-2 flex items-center gap-3">
-            <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-muted">
-              <div
-                className="h-full rounded-full bg-primary transition-all"
-                style={{ width: `${plan.goal.progressPercent}%` }}
-              />
-            </div>
-            <span className="shrink-0 text-xs font-medium tabular-nums text-muted-foreground">
-              {plan.goal.progressPercent}%
-            </span>
+            {hideAmounts ? (
+              <>
+                <div
+                  aria-hidden="true"
+                  className="h-1.5 flex-1 rounded-full bg-muted"
+                />
+                <span className="shrink-0 text-xs text-muted-foreground">
+                  {tInsights("hiddenProgressPlaceholder")}
+                </span>
+              </>
+            ) : (
+              <>
+                <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-muted">
+                  <div
+                    className="h-full rounded-full bg-primary motion-safe:transition-all"
+                    style={{ inlineSize: `${plan.goal.progressPercent}%` }}
+                  />
+                </div>
+                <span className="shrink-0 text-xs font-medium tabular-nums text-muted-foreground">
+                  {plan.goal.progressPercent}%
+                </span>
+              </>
+            )}
           </div>
         </Link>
       ) : null}
@@ -307,6 +365,13 @@ export function HomeDashboard({
         rates={rates}
         homeCurrency={currency}
         todayIso={plan.todayIso}
+        offlineDisabled={!isOnline}
+      />
+
+      {/* N10: Celebration banner positioned below main content so its arrival never shifts hero or controls */}
+      <CelebrationBanner
+        celebrations={celebrations}
+        onDismissed={() => void reloadPlan()}
       />
 
       {/* Safe-to-Spend Breakdown Modal */}

@@ -152,6 +152,7 @@ export interface ApiPeriod {
   savingMinor: number;
   sweptMinor: number;
   safeToSpendAfterMinor: number;
+  safeToSpendAfterIncomplete: boolean;
   sweepSkippedIncomplete: boolean;
   missingRatePairs: string[];
 }
@@ -165,6 +166,7 @@ export interface ApiPaydayPlan {
   savingMinor: number;
   sweptMinor: number;
   safeToSpendAfterMinor: number;
+  safeToSpendAfterIncomplete: boolean;
   sweepSkippedIncomplete: boolean;
   missingRatePairs: string[];
 }
@@ -192,6 +194,8 @@ export interface ApiPlanSummary {
   } | null;
   lateSalary: LateSalaryState;
   usualDailySpendMinor: number | null;
+  usualDailySpendIncomplete: boolean;
+  usualDailySpendMissingRatePairs: string[];
   overspendGoalDays: number | null;
   pot: {
     balanceMinor: number;
@@ -216,6 +220,12 @@ export interface ApiCelebrationsState {
   pendingStreakMilestone: 4 | 12 | 26 | 52 | null;
   lastCelebratedGoalMilestone: number;
   lastCelebratedStreakMilestone: number;
+}
+
+export interface ApiHomeRetentionData {
+  weeklyRecap: WeeklyRecapSummary;
+  streak: StreakSummary;
+  celebrations: ApiCelebrationsState;
 }
 
 export interface ApiInsightsData {

@@ -1,5 +1,10 @@
 import type { AccountType } from "./accounts";
-import { addCalendarDays, diffCalendarDays } from "./dates";
+import {
+  addCalendarDays,
+  daysInMonth,
+  diffCalendarDays,
+  formatYmd,
+} from "./dates";
 import {
   convertMinorUnitsRational,
   divideRoundHalfAwayFromZero,
@@ -8,11 +13,11 @@ import {
 } from "./exchange";
 import { MAX_AMOUNT_MINOR, toSafeInteger } from "./money";
 import {
-  advanceDueDate,
   allocateWalletBalanceAcrossBills,
   computeSubscriptionMetrics,
   type RecurringIntervalUnit,
   type RecurringKind,
+  type RecurringSchedule,
 } from "./recurring";
 
 export interface SafeToSpendBreakdown {
@@ -73,7 +78,75 @@ export interface AssembledSafeToSpendInputs {
   missingRateCurrencies: string[];
 }
 
-const MAX_BILL_OCCURRENCES_IN_HORIZON = 120;
+/**
+ * Computes the exact number of recurring occurrences strictly before
+ * `cutoffExclusive` arithmetically, with no silent cap (N8).
+ */
+export function countBillOccurrencesBefore(
+  nextDueDate: string,
+  cutoffExclusive: string,
+  schedule: RecurringSchedule,
+): number {
+  if (nextDueDate >= cutoffExclusive) {
+    return 0;
+  }
+  const stepMonths =
+    schedule.intervalUnit === "year"
+      ? schedule.intervalCount * 12
+      : schedule.intervalCount;
+  if (!Number.isInteger(stepMonths) || stepMonths < 1) {
+    return 1;
+  }
+
+  const startYear = Number(nextDueDate.slice(0, 4));
+  const startMonth = Number(nextDueDate.slice(5, 7));
+  const cutYear = Number(cutoffExclusive.slice(0, 4));
+  const cutMonth = Number(cutoffExclusive.slice(5, 7));
+
+  const startYm = startYear * 12 + (startMonth - 1);
+  const cutYm = cutYear * 12 + (cutMonth - 1);
+  const diffMonths = cutYm - startYm;
+  if (diffMonths < 0) {
+    return 0;
+  }
+
+  const kMax = Math.floor(diffMonths / stepMonths);
+  if (kMax === 0) {
+    return 1;
+  }
+
+  const targetYm = startYm + kMax * stepMonths;
+  const targetYear = Math.floor(targetYm / 12);
+  const targetMonth = (targetYm % 12) + 1;
+  const clampedDay = Math.min(
+    schedule.anchorDay,
+    daysInMonth(targetYear, targetMonth),
+  );
+  const dateAtKMax = formatYmd(targetYear, targetMonth, clampedDay);
+  return dateAtKMax < cutoffExclusive ? kMax + 1 : kMax;
+}
+
+function getOccurrenceDateAtStep(
+  nextDueDate: string,
+  stepIndex: number,
+  schedule: RecurringSchedule,
+): string {
+  if (stepIndex === 0) return nextDueDate;
+  const stepMonths =
+    schedule.intervalUnit === "year"
+      ? schedule.intervalCount * 12
+      : schedule.intervalCount;
+  const startYear = Number(nextDueDate.slice(0, 4));
+  const startMonth = Number(nextDueDate.slice(5, 7));
+  const targetYm = startYear * 12 + (startMonth - 1) + stepIndex * stepMonths;
+  const targetYear = Math.floor(targetYm / 12);
+  const targetMonth = (targetYm % 12) + 1;
+  const clampedDay = Math.min(
+    schedule.anchorDay,
+    daysInMonth(targetYear, targetMonth),
+  );
+  return formatYmd(targetYear, targetMonth, clampedDay);
+}
 
 /**
  * Pure domain assembly of Safe-to-Spend inputs from plain account, recurring,
@@ -203,26 +276,19 @@ export function assembleSafeToSpendInputs(params: {
       : null;
 
     if (item.kind === "bill") {
-      // Enumerate every unpaid occurrence strictly before billsCutoffExclusive.
-      const occurrenceDates: string[] = [];
-      let cursorDate = item.nextDueDate;
-      while (
-        cursorDate < billsCutoffExclusive &&
-        occurrenceDates.length < MAX_BILL_OCCURRENCES_IN_HORIZON
-      ) {
-        occurrenceDates.push(cursorDate);
-        try {
-          cursorDate = advanceDueDate(cursorDate, {
-            intervalUnit: item.intervalUnit,
-            intervalCount: item.intervalCount,
-            anchorDay: item.anchorDay,
-          });
-        } catch {
-          break;
-        }
-      }
+      // N8: Compute exact occurrence count strictly before billsCutoffExclusive arithmetically.
+      const schedule: RecurringSchedule = {
+        intervalUnit: item.intervalUnit,
+        intervalCount: item.intervalCount,
+        anchorDay: item.anchorDay,
+      };
+      const occurrenceCount = countBillOccurrencesBefore(
+        item.nextDueDate,
+        billsCutoffExclusive,
+        schedule,
+      );
 
-      if (occurrenceDates.length === 0) continue;
+      if (occurrenceCount === 0) continue;
 
       const usesNonSpendableWallet =
         linkedAccount !== null &&
@@ -255,10 +321,10 @@ export function assembleSafeToSpendInputs(params: {
         }
 
         const list = walletOccurrencesByWalletId.get(linkedAccount.id) ?? [];
-        for (let i = 0; i < occurrenceDates.length; i++) {
+        for (let i = 0; i < occurrenceCount; i++) {
           list.push({
             id: `${item.id}#${i}`,
-            nextDueDate: occurrenceDates[i],
+            nextDueDate: getOccurrenceDateAtStep(item.nextDueDate, i, schedule),
             expectedInWalletMinor,
           });
         }
@@ -286,7 +352,7 @@ export function assembleSafeToSpendInputs(params: {
             ),
           );
           billsReserved +=
-            BigInt(singleHomeMinor) * BigInt(occurrenceDates.length);
+            BigInt(singleHomeMinor) * BigInt(occurrenceCount);
         }
       }
     } else if (item.kind === "subscription") {
@@ -451,49 +517,89 @@ export function computeSafeToSpend(params: {
 
 export interface DailySpendSample {
   occurredOn: string;
-  /** Signed spend in home currency minor units (positive = spending outflow). */
-  spendHomeMinor: number;
+  /** Signed spend in home currency minor units, or null when exchange rate is missing. */
+  spendHomeMinor: number | null;
+  /** Missing pair string `"FROM->TO"` when `spendHomeMinor` is null. */
+  missingRatePair?: string | null;
+}
+
+export interface UsualDailySpendResult {
+  usualDailySpendMinor: number | null;
+  incomplete: boolean;
+  missingRatePairs: string[];
 }
 
 /**
  * Computes usual daily spend = average daily expenses (expenses and Untracked
  * adjustments, not transfers) over the last 60 days of data.
  * Requires at least 7 days of history (`today - earliestDate + 1 >= 7`), else null.
+ * N2: If any sample in the window has a missing exchange rate, marks incomplete
+ * and returns `usualDailySpendMinor: null` instead of counting it as zero.
  */
-export function computeUsualDailySpend(params: {
+export function computeUsualDailySpendDetailed(params: {
   samples: readonly DailySpendSample[];
   earliestHistoryDate: string | null;
   todayIso: string;
-}): number | null {
+}): UsualDailySpendResult {
   if (!params.earliestHistoryDate) {
-    return null;
+    return { usualDailySpendMinor: null, incomplete: false, missingRatePairs: [] };
   }
 
   const historyDays =
     diffCalendarDays(params.earliestHistoryDate, params.todayIso) + 1;
   if (historyDays < 7) {
-    return null;
+    return { usualDailySpendMinor: null, incomplete: false, missingRatePairs: [] };
   }
 
   const effectiveDays = Math.min(60, historyDays);
   const windowStart = addCalendarDays(params.todayIso, -(effectiveDays - 1));
 
   let totalSpend = BigInt(0);
+  const missingPairs = new Set<string>();
+  let incomplete = false;
+
   for (const s of params.samples) {
     if (s.occurredOn < windowStart || s.occurredOn > params.todayIso) {
+      continue;
+    }
+    if (s.spendHomeMinor === null) {
+      incomplete = true;
+      if (s.missingRatePair) {
+        missingPairs.add(s.missingRatePair);
+      }
       continue;
     }
     totalSpend += BigInt(s.spendHomeMinor);
   }
 
-  if (totalSpend <= BigInt(0)) {
-    return 0;
+  if (incomplete) {
+    return {
+      usualDailySpendMinor: null,
+      incomplete: true,
+      missingRatePairs: Array.from(missingPairs).sort(),
+    };
   }
 
-  return toSafeInteger(
-    divideRoundHalfAwayFromZero(totalSpend, BigInt(effectiveDays)),
-    "Usual daily spend",
-  );
+  if (totalSpend <= BigInt(0)) {
+    return { usualDailySpendMinor: 0, incomplete: false, missingRatePairs: [] };
+  }
+
+  return {
+    usualDailySpendMinor: toSafeInteger(
+      divideRoundHalfAwayFromZero(totalSpend, BigInt(effectiveDays)),
+      "Usual daily spend",
+    ),
+    incomplete: false,
+    missingRatePairs: [],
+  };
+}
+
+export function computeUsualDailySpend(params: {
+  samples: readonly DailySpendSample[];
+  earliestHistoryDate: string | null;
+  todayIso: string;
+}): number | null {
+  return computeUsualDailySpendDetailed(params).usualDailySpendMinor;
 }
 
 export interface LateSalaryState {

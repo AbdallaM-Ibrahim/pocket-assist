@@ -17,17 +17,23 @@ export function CelebrationBanner({
   onDismissed,
 }: CelebrationBannerProps) {
   const t = useTranslations("celebrations");
-  const [dismissedGoal, setDismissedGoal] = useState(false);
-  const [dismissedStreak, setDismissedStreak] = useState(false);
+  // N10: Dismissal is keyed by milestone value so a higher milestone still shows.
+  const [dismissedGoalMilestone, setDismissedGoalMilestone] = useState<
+    number | null
+  >(null);
+  const [dismissedStreakMilestone, setDismissedStreakMilestone] = useState<
+    number | null
+  >(null);
 
   const goalMilestone =
-    !dismissedGoal && celebrations.pendingGoalMilestone !== null
+    celebrations.pendingGoalMilestone !== null &&
+    dismissedGoalMilestone !== celebrations.pendingGoalMilestone
       ? celebrations.pendingGoalMilestone
       : null;
   const streakMilestone =
     goalMilestone === null &&
-    !dismissedStreak &&
-    celebrations.pendingStreakMilestone !== null
+    celebrations.pendingStreakMilestone !== null &&
+    dismissedStreakMilestone !== celebrations.pendingStreakMilestone
       ? celebrations.pendingStreakMilestone
       : null;
 
@@ -37,7 +43,7 @@ export function CelebrationBanner({
 
   async function handleDismiss() {
     if (goalMilestone !== null) {
-      setDismissedGoal(true);
+      setDismissedGoalMilestone(goalMilestone);
       await fetch("/api/v1/me", {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
@@ -48,7 +54,7 @@ export function CelebrationBanner({
     }
 
     if (streakMilestone !== null) {
-      setDismissedStreak(true);
+      setDismissedStreakMilestone(streakMilestone);
       await fetch("/api/v1/me", {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
@@ -73,18 +79,18 @@ export function CelebrationBanner({
           : "border-amber-500/35 bg-amber-500/10 text-amber-950 dark:text-amber-100",
       )}
     >
-      {/* Decorative spark dots — purely visual, motion gated by prefers-reduced-motion */}
+      {/* Decorative spark dots — purely visual, logical CSS, motion gated by prefers-reduced-motion */}
       <span
         aria-hidden="true"
         className={cn(
-          "celebration-spark absolute end-14 top-2 size-1.5 rounded-full",
+          "celebration-spark absolute end-14 inset-block-start-2 size-1.5 rounded-full",
           isGoal ? "bg-emerald-500" : "bg-amber-500",
         )}
       />
       <span
         aria-hidden="true"
         className={cn(
-          "celebration-spark absolute end-24 bottom-2 size-1 rounded-full [animation-delay:180ms]",
+          "celebration-spark absolute end-24 inset-block-end-2 size-1 rounded-full [animation-delay:180ms]",
           isGoal ? "bg-teal-400" : "bg-orange-400",
         )}
       />

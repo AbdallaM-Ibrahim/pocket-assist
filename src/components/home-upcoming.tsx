@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { useTranslations } from "next-intl";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { Amount } from "@/components/amount";
 import { PaydayPlanSheet } from "@/components/payday-plan-sheet";
 import { RecurringConfirmSheet } from "@/components/recurring-confirm-sheet";
@@ -28,6 +28,7 @@ interface HomeUpcomingProps {
   rates: ApiRate[];
   homeCurrency: string;
   todayIso: string;
+  offlineDisabled?: boolean;
 }
 
 export function HomeUpcoming({
@@ -36,9 +37,11 @@ export function HomeUpcoming({
   rates,
   homeCurrency,
   todayIso,
+  offlineDisabled = false,
 }: HomeUpcomingProps) {
   const tHome = useTranslations("home");
   const tPlan = useTranslations("plan");
+  const offlineNoteId = useId();
 
   const [items, setItems] = useState<ApiUpcomingItem[]>(
     initialItems.slice(0, 3),
@@ -95,7 +98,14 @@ export function HomeUpcoming({
         <CardHeader className="flex flex-row items-center justify-between gap-4">
           <div>
             <CardTitle className="text-base">{tHome("upcomingTitle")}</CardTitle>
-            <CardDescription>{tPlan("comingUpDescription")}</CardDescription>
+            <CardDescription>
+            {tPlan("comingUpDescription")}
+            {offlineDisabled ? (
+              <span id={offlineNoteId} className="mt-1 block text-xs">
+                {tHome("offlineActionDisabled")}
+              </span>
+            ) : null}
+          </CardDescription>
           </div>
           <Button asChild variant="outline" size="sm">
             <Link href="/plan">{tHome("viewAllPlan")}</Link>
@@ -163,6 +173,10 @@ export function HomeUpcoming({
                           type="button"
                           size="sm"
                           variant="outline"
+                          disabled={offlineDisabled}
+                          aria-describedby={
+                            offlineDisabled ? offlineNoteId : undefined
+                          }
                           aria-label={
                             item.kind === "income"
                               ? tPlan("receivedActionFor", {
