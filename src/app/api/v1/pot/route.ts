@@ -12,7 +12,7 @@ import { getOrCreateUserSettings } from "@/server/users";
 
 const createPotEntrySchema = z
   .object({
-    kind: z.enum(["manual", "withdraw"]),
+    kind: z.enum(["manual", "withdraw", "invest"]),
     amountMinor: positiveAmountMinorSchema,
     occurredOn: boundedIsoDateSchema.optional(),
     note: safeTextSchema(300).nullable().optional(),
@@ -33,6 +33,7 @@ export async function GET() {
   return NextResponse.json({
     homeCurrency: settings.homeCurrency,
     balanceMinor: pot.balanceMinor,
+    investedTotalMinor: pot.investedTotalMinor,
     entries: pot.entries,
   });
 }
@@ -57,7 +58,11 @@ export async function POST(request: Request) {
   }
 
   return NextResponse.json(
-    { entry: result.entry, balanceMinor: result.balanceMinor },
+    {
+      entry: result.entry,
+      balanceMinor: result.balanceMinor,
+      investedTotalMinor: result.investedTotalMinor,
+    },
     { status: 201 },
   );
 }

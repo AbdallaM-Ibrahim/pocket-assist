@@ -25,13 +25,21 @@ describe("dates domain utilities", () => {
     expect(isValidIsoDate("not-a-date")).toBe(false);
   });
 
-  it("validates and canonicalizes IANA timezones accepted by Intl", () => {
+  it("validates and canonicalizes IANA timezones accepted by Intl and rejects raw offsets", () => {
     expect(isValidTimeZone("Africa/Cairo")).toBe(true);
     expect(isValidTimeZone("America/New_York")).toBe(true);
     expect(canonicalizeTimeZone("Etc/UTC")).toBe("UTC");
+    expect(canonicalizeTimeZone("UTC")).toBe("UTC");
     expect(timeZoneSchema.parse("Egypt")).toBe("Africa/Cairo");
     expect(isValidTimeZone("Mars/Olympus")).toBe(false);
     expect(isValidTimeZone("")).toBe(false);
+    // Reject raw UTC offsets
+    expect(isValidTimeZone("+02:00")).toBe(false);
+    expect(isValidTimeZone("-05:00")).toBe(false);
+    expect(isValidTimeZone("+0200")).toBe(false);
+    expect(isValidTimeZone("GMT+2")).toBe(false);
+    expect(isValidTimeZone("UTC+02:00")).toBe(false);
+    expect(timeZoneSchema.safeParse("+02:00").success).toBe(false);
   });
 
   it("bounds schedule and transaction dates to 2000-2100", () => {

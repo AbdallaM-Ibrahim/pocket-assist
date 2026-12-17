@@ -23,7 +23,11 @@ import {
   type SubscriptionMetrics,
   type UpcomingItem,
 } from "@/domain/recurring";
-import { listAccountsWithBalances, type AccountWithComputed } from "./accounts";
+import {
+  getUserCurrenciesNeedingDailyRates,
+  listAccountsWithBalances,
+  type AccountWithComputed,
+} from "./accounts";
 import { db } from "./db";
 import { getPgErrorCode } from "./db/errors";
 import {
@@ -40,7 +44,11 @@ import {
   verifyAccountsBalanceSafeTx,
   type TransactionWithDetails,
 } from "./transactions";
-import { lockUserSettingsTx, type DbOrTx } from "./users";
+import {
+  getOrCreateUserSettings,
+  lockUserSettingsTx,
+  type DbOrTx,
+} from "./users";
 
 export interface RecurringItemWithDetails extends RecurringItemRow {
   expectedAmountMinor: number;
@@ -106,6 +114,8 @@ export interface PaydayPlanSnapshot {
   savingMinor: number;
   sweptMinor: number;
   safeToSpendAfterMinor: number;
+  sweepSkippedIncomplete: boolean;
+  missingRatePairs: string[];
 }
 
 interface RecentVariablePaymentSqlRow {
@@ -123,13 +133,18 @@ export async function listRecurringItems(
     timeZone?: string | null;
     activeCurrencies?: readonly string[];
     preloadedAccounts?: readonly AccountWithComputed[];
+    conn?: DbOrTx;
+    cacheOnlyRates?: boolean;
   },
 ): Promise<{
   items: RecurringItemWithDetails[];
   subscriptionBurn: SubscriptionBurnTotals;
 }> {
+  const conn = options?.conn ?? db;
+  const cacheOnlyRates = options?.cacheOnlyRates ?? false;
+
   const [rows, accountsResult, categories] = await Promise.all([
-    db
+    conn
       .select()
       .from(recurringItem)
       .where(eq(recurringItem.userId, userId))
@@ -144,8 +159,10 @@ export async function listRecurringItems(
           includeArchived: true,
           timeZone: options?.timeZone,
           activeCurrencies: options?.activeCurrencies,
+          conn,
+          cacheOnlyRates,
         }),
-    db
+    conn
       .select({ id: category.id, name: category.name })
       .from(category)
       .where(eq(category.userId, userId)),
@@ -179,7 +196,7 @@ export async function listRecurringItems(
   >();
 
   if (hasVariableBills) {
-    const sqlRes = await db.execute(sql`
+    const sqlRes = await conn.execute(sql`
       SELECT
         recurring_item_id,
         amount_minor::text AS amount_minor,
@@ -203,6 +220,7 @@ export async function listRecurringItems(
           AND ri.user_id = t.user_id
         WHERE t.user_id = ${userId}
           AND t.deleted_at IS NULL
+          AND t.type = 'expense'
           AND ri.kind = 'bill'
           AND ri.is_variable = true
           AND (
@@ -266,11 +284,17 @@ export async function listRecurringItems(
   }
 
   const [ratesToHome, directPairResults] = await Promise.all([
-    getRatesToHome(homeCurrency, Array.from(homeNeededCurrencies)),
+    getRatesToHome(homeCurrency, Array.from(homeNeededCurrencies), {
+      conn,
+      cacheOnly: cacheOnlyRates,
+    }),
     Promise.all(
       Array.from(directPairsNeeded.values()).map(async (pair) => ({
         key: `${pair.base}->${pair.quote}`,
-        info: await getDailyRate(pair.base, pair.quote),
+        info: await getDailyRate(pair.base, pair.quote, {
+          conn,
+          cacheOnly: cacheOnlyRates,
+        }),
       })),
     ),
   ]);
@@ -810,10 +834,15 @@ export type SalaryPaydayExecutor = (params: {
   salaryTransactionId: string;
   salaryAccountCurrency: string;
   salaryAccountCustomRate: string | null;
+  salaryAccountIncludeInSpendable: boolean;
   salaryAmountAccountMinor: number;
   occurredOn: string;
   nextSalaryDueDateAfterAdvance: string;
-}) => Promise<PaydayPlanSnapshot>;
+  insertSalaryTxAndAdvance: () => Promise<RecurringItemRow>;
+}) => Promise<
+  | { ok: true; snapshot: PaydayPlanSnapshot; updatedItem: RecurringItemRow }
+  | { ok: false; status: number; code?: string; error: string }
+>;
 
 /**
  * Atomically confirms a recurring occurrence ("Paid" / "Received"), creating
@@ -855,6 +884,20 @@ export async function confirmRecurringOccurrence(
 > {
   if (!isBoundedIsoDate(input.occurrenceDate)) {
     return { ok: false, status: 400, error: "Invalid occurrence date" };
+  }
+
+  // I6: Prefetch any needed daily exchange rates BEFORE opening the DB transaction,
+  // so the payday transaction never needs a second pool connection or outbound fetch.
+  if (options?.onSalaryPayday) {
+    const preSettings = await getOrCreateUserSettings(userId);
+    const currenciesNeeded = await getUserCurrenciesNeedingDailyRates(
+      userId,
+      preSettings.homeCurrency,
+      preSettings.activeCurrencies,
+    );
+    if (currenciesNeeded.length > 0) {
+      await getRatesToHome(preSettings.homeCurrency, currenciesNeeded);
+    }
   }
 
   try {
@@ -921,6 +964,16 @@ export async function confirmRecurringOccurrence(
         };
       }
 
+      // I1: Reject confirm on a paused (inactive) recurring item after replay check.
+      if (!item.active) {
+        return {
+          ok: false as const,
+          status: 409,
+          code: "ITEM_INACTIVE",
+          error: "This recurring item is paused. Resume it before confirming.",
+        };
+      }
+
       // Must match item's current nextDueDate; otherwise stale sheet -> 409.
       if (input.occurrenceDate !== item.nextDueDate) {
         return {
@@ -950,6 +1003,16 @@ export async function confirmRecurringOccurrence(
           status: 404,
           code: "ACCOUNT_NOT_FOUND",
           error: "Account not found",
+        };
+      }
+
+      // I4: Recurring confirms must reference active accounts.
+      if (account.archived) {
+        return {
+          ok: false as const,
+          status: 400,
+          code: "ACCOUNT_ARCHIVED",
+          error: "Cannot confirm a recurring item on an archived account",
         };
       }
 
@@ -999,14 +1062,59 @@ export async function confirmRecurringOccurrence(
 
       const newTxId = crypto.randomUUID();
 
-      // Milestone 4: if this is the salary item, compute sweep BEFORE inserting the income!
+      const insertSalaryTxAndAdvance = async (): Promise<RecurringItemRow> => {
+        await tx.insert(transaction).values({
+          id: newTxId,
+          userId,
+          accountId: account.id,
+          type: txType,
+          amountMinor: input.amountMinor,
+          currency: account.currency,
+          categoryId: item.categoryId,
+          occurredOn,
+          occurredAt: new Date(),
+          note: input.note?.trim() || item.name,
+          destinationAccountId: null,
+          destinationAmountMinor: null,
+          exchangeRate: null,
+          originalAmountMinor: isCrossCurrency ? baseAmountMinor : null,
+          originalCurrency: isCrossCurrency ? item.currency : null,
+          recurringItemId: item.id,
+          recurringOccurrenceDate: input.occurrenceDate,
+        });
+
+        await verifyAccountsBalanceSafeTx(tx, userId, settings.homeCurrency, [
+          account,
+        ]);
+
+        const nextUpdates: Partial<typeof recurringItem.$inferInsert> = {
+          lastPaidDate: occurredOn,
+          nextDueDate,
+        };
+
+        if (input.updateFutureAmount) {
+          nextUpdates.amountMinor = baseAmountMinor;
+        }
+
+        const [updatedItemRow] = await tx
+          .update(recurringItem)
+          .set(nextUpdates)
+          .where(and(eq(recurringItem.userId, userId), eq(recurringItem.id, id)))
+          .returning();
+
+        return updatedItemRow;
+      };
+
+      // Milestone 4 + N2: if this is the salary item, execute payday atomically
+      // (pre-salary sweep -> insert salary & advance -> post-salary snapshot).
       let paydayPlan: PaydayPlanSnapshot | null = null;
+      let updatedItem: RecurringItemRow;
       if (
         item.kind === "income" &&
         item.startsPeriod &&
         options?.onSalaryPayday
       ) {
-        paydayPlan = await options.onSalaryPayday({
+        const paydayRes = await options.onSalaryPayday({
           tx,
           userId,
           homeCurrency: settings.homeCurrency,
@@ -1016,50 +1124,20 @@ export async function confirmRecurringOccurrence(
           salaryTransactionId: newTxId,
           salaryAccountCurrency: account.currency,
           salaryAccountCustomRate: account.customRateToHome,
+          salaryAccountIncludeInSpendable: account.includeInSpendable,
           salaryAmountAccountMinor: input.amountMinor,
           occurredOn,
           nextSalaryDueDateAfterAdvance: nextDueDate,
+          insertSalaryTxAndAdvance,
         });
+        if (!paydayRes.ok) {
+          return paydayRes;
+        }
+        paydayPlan = paydayRes.snapshot;
+        updatedItem = paydayRes.updatedItem;
+      } else {
+        updatedItem = await insertSalaryTxAndAdvance();
       }
-
-      await tx.insert(transaction).values({
-        id: newTxId,
-        userId,
-        accountId: account.id,
-        type: txType,
-        amountMinor: input.amountMinor,
-        currency: account.currency,
-        categoryId: item.categoryId,
-        occurredOn,
-        occurredAt: new Date(),
-        note: input.note?.trim() || item.name,
-        destinationAccountId: null,
-        destinationAmountMinor: null,
-        exchangeRate: null,
-        originalAmountMinor: isCrossCurrency ? baseAmountMinor : null,
-        originalCurrency: isCrossCurrency ? item.currency : null,
-        recurringItemId: item.id,
-        recurringOccurrenceDate: input.occurrenceDate,
-      });
-
-      await verifyAccountsBalanceSafeTx(tx, userId, settings.homeCurrency, [
-        account,
-      ]);
-
-      const nextUpdates: Partial<typeof recurringItem.$inferInsert> = {
-        lastPaidDate: occurredOn,
-        nextDueDate,
-      };
-
-      if (input.updateFutureAmount) {
-        nextUpdates.amountMinor = baseAmountMinor;
-      }
-
-      const [updatedItem] = await tx
-        .update(recurringItem)
-        .set(nextUpdates)
-        .where(and(eq(recurringItem.userId, userId), eq(recurringItem.id, id)))
-        .returning();
 
       return {
         ok: true as const,
@@ -1197,26 +1275,34 @@ export async function listUpcoming(
     days?: number;
     timeZone?: string | null;
     activeCurrencies?: readonly string[];
+    preloadedAccounts?: readonly AccountWithComputed[];
+    preloadedRecurring?: readonly RecurringItemWithDetails[];
+    conn?: DbOrTx;
+    cacheOnlyRates?: boolean;
   },
 ): Promise<{ todayIso: string; items: UpcomingItem[] }> {
   const windowDays = Math.min(Math.max(options?.days ?? 30, 1), 365);
   const todayIso = getTodayInTimeZone(options?.timeZone);
 
-  const accountsResult = await listAccountsWithBalances(userId, homeCurrency, {
-    includeArchived: false,
-    timeZone: options?.timeZone,
-    activeCurrencies: options?.activeCurrencies,
-  });
+  const accountsResult = options?.preloadedAccounts
+    ? { accounts: options.preloadedAccounts.filter((a) => !a.archived) }
+    : await listAccountsWithBalances(userId, homeCurrency, {
+        includeArchived: false,
+        timeZone: options?.timeZone,
+        activeCurrencies: options?.activeCurrencies,
+        conn: options?.conn,
+        cacheOnlyRates: options?.cacheOnlyRates,
+      });
 
-  const { items: recurringList } = await listRecurringItems(
-    userId,
-    homeCurrency,
-    {
-      timeZone: options?.timeZone,
-      activeCurrencies: options?.activeCurrencies,
-      preloadedAccounts: accountsResult.accounts,
-    },
-  );
+  const { items: recurringList } = options?.preloadedRecurring
+    ? { items: [...options.preloadedRecurring] }
+    : await listRecurringItems(userId, homeCurrency, {
+        timeZone: options?.timeZone,
+        activeCurrencies: options?.activeCurrencies,
+        preloadedAccounts: accountsResult.accounts,
+        conn: options?.conn,
+        cacheOnlyRates: options?.cacheOnlyRates,
+      });
 
   const creditStatements: {
     accountId: string;

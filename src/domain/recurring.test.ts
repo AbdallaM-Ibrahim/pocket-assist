@@ -4,6 +4,7 @@ import {
   allocateWalletBalanceAcrossBills,
   buildUpcomingItems,
   computeBillReserveNetOfWallet,
+  computeFirstDueDateForDay,
   computeSubscriptionBurnTotals,
   computeSubscriptionMetrics,
   computeSubscriptionMonthlyEquivalentMinor,
@@ -53,6 +54,17 @@ describe("recurring domain utilities", () => {
     expect(y2027).toBe("2027-02-28");
     const y2028 = advanceDueDate(y2027, leapSchedule);
     expect(y2028).toBe("2028-02-29");
+  });
+
+  it("computes bounded first due date for a usual day of month and rejects dates past 2100", () => {
+    expect(computeFirstDueDateForDay("2026-03-10", 25)).toBe("2026-03-25");
+    expect(computeFirstDueDateForDay("2026-03-25", 25)).toBe("2026-03-25");
+    expect(computeFirstDueDateForDay("2026-03-26", 25)).toBe("2026-04-25");
+    expect(computeFirstDueDateForDay("2026-02-20", 31)).toBe("2026-02-28");
+    expect(computeFirstDueDateForDay("2026-02-28", 31)).toBe("2026-02-28");
+    expect(computeFirstDueDateForDay("2026-01-31", 15)).toBe("2026-02-15");
+    // Past 2100 is rejected via advanceDueDate
+    expect(() => computeFirstDueDateForDay("2100-12-26", 25)).toThrow(RangeError);
   });
 
   it("estimates variable bills using only payments in the item's current currency", () => {

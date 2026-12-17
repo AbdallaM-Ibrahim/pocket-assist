@@ -160,19 +160,28 @@ export async function requireApiMutation(
   if (request.method === "DELETE" && request.body) {
     const reader = request.body.getReader();
     try {
-      const first = await reader.read();
-      if (!first.done && first.value && first.value.byteLength > 0) {
-        await reader.cancel();
-        return {
-          ok: false,
-          response: NextResponse.json(
-            { error: "DELETE requests must not include a body" },
-            { status: 400 },
-          ),
-        };
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value && value.byteLength > 0) {
+          await reader.cancel();
+          return {
+            ok: false,
+            response: NextResponse.json(
+              { error: "DELETE requests must not include a body" },
+              { status: 400 },
+            ),
+          };
+        }
       }
     } catch {
-      // Ignore stream read errors on empty DELETE bodies
+      return {
+        ok: false,
+        response: NextResponse.json(
+          { error: "Failed to read request body" },
+          { status: 400 },
+        ),
+      };
     } finally {
       reader.releaseLock();
     }

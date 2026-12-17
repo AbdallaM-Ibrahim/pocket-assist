@@ -62,9 +62,9 @@ export function PlanOverviewSections({
   const [floorSavedMsg, setFloorSavedMsg] = useState<string | null>(null);
   const [floorError, setFloorError] = useState<string | null>(null);
 
-  // Pot add/withdraw modal
+  // Pot add/withdraw/invest modal
   const [potModalKind, setPotModalKind] = useState<
-    "manual" | "withdraw" | null
+    "manual" | "withdraw" | "invest" | null
   >(null);
   const [potAmountInput, setPotAmountInput] = useState("");
   const [potNote, setPotNote] = useState("");
@@ -111,8 +111,9 @@ export function PlanOverviewSections({
     };
   }, [reloadPlan]);
 
-  // Live afford check calculation
+  // Live afford check calculation (N4: unavailable when rates are missing; N9: 0-day horizon on salary day)
   const affordResult = useMemo(() => {
+    if (plan.incomplete) return null;
     const minor = parseDecimalToMinorUnits(affordInput, currency);
     if (!minor || minor <= 0) return null;
     try {
@@ -120,7 +121,7 @@ export function PlanOverviewSections({
         amountMinor: minor,
         safeToSpendMinor: plan.safeToSpendMinor,
         perDayMinor: plan.perDayMinor,
-        daysLeft: plan.daysUntilSalary,
+        daysLeft: Math.max(0, plan.daysUntilSalary ?? 0),
         usualDailySpendMinor: plan.usualDailySpendMinor,
       });
     } catch {
@@ -184,7 +185,11 @@ export function PlanOverviewSections({
           code?: string;
         } | null;
         if (data?.code === "INSUFFICIENT_POT_BALANCE") {
-          setPotError(t("potInsufficientError"));
+          setPotError(
+            potModalKind === "invest"
+              ? t("potInvestInsufficientError")
+              : t("potInsufficientError"),
+          );
           return;
         }
         setPotError(tCommon("errorGeneric"));
@@ -286,6 +291,8 @@ export function PlanOverviewSections({
         return t("potEntryManual");
       case "withdraw":
         return t("potEntryWithdraw");
+      case "invest":
+        return t("potEntryInvest");
     }
   };
 
@@ -314,7 +321,16 @@ export function PlanOverviewSections({
             />
           </div>
 
-          {affordResult ? (
+          {plan.incomplete ? (
+            <p
+              role="status"
+              className="rounded-xl border border-border bg-muted/40 px-4 py-3 text-sm text-muted-foreground"
+            >
+              {t("affordIncompleteNotice", {
+                pairs: plan.missingRatePairs.join(", "),
+              })}
+            </p>
+          ) : affordResult ? (
             <div
               role="status"
               className={cn(
@@ -355,7 +371,7 @@ export function PlanOverviewSections({
             <CardTitle className="text-base">{t("potTitle")}</CardTitle>
             <CardDescription>{t("potDescription")}</CardDescription>
           </div>
-          <div className="flex gap-2">
+          <div className="flex flex-wrap gap-2">
             <Button
               type="button"
               size="sm"
@@ -382,11 +398,37 @@ export function PlanOverviewSections({
             >
               {t("potWithdrawButton")}
             </Button>
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              onClick={() => {
+                setPotError(null);
+                setPotAmountInput("");
+                setPotNote("");
+                setPotModalKind("invest");
+              }}
+            >
+              {t("potInvestButton")}
+            </Button>
           </div>
         </CardHeader>
         <CardContent className="space-y-4">
-          <div className="text-3xl font-semibold tracking-tight">
-            <Amount minorUnits={plan.pot.balanceMinor} currency={currency} />
+          <div className="flex flex-wrap items-baseline justify-between gap-3">
+            <div className="text-3xl font-semibold tracking-tight">
+              <Amount minorUnits={plan.pot.balanceMinor} currency={currency} />
+            </div>
+            {plan.pot.investedTotalMinor > 0 ? (
+              <p className="text-xs text-muted-foreground">
+                {t("potInvestedTotalLabel")}:{" "}
+                <span className="font-semibold text-foreground">
+                  <Amount
+                    minorUnits={plan.pot.investedTotalMinor}
+                    currency={currency}
+                  />
+                </span>
+              </p>
+            ) : null}
           </div>
 
           {plan.pot.entries.length === 0 ? (
@@ -457,7 +499,7 @@ export function PlanOverviewSections({
               <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
                 <span>
                   <Amount
-                    minorUnits={plan.goal.potBalanceMinor}
+                    minorUnits={plan.goal.progressMinor}
                     currency={currency}
                   />{" "}
                   /{" "}
@@ -475,6 +517,27 @@ export function PlanOverviewSections({
                     : plan.goal.targetDate}
                 </span>
               </div>
+
+              {plan.goal.investedTotalMinor > 0 ? (
+                <p className="text-xs text-muted-foreground">
+                  {t("goalSavedPart")}:{" "}
+                  <Amount
+                    minorUnits={plan.goal.potBalanceMinor}
+                    currency={currency}
+                  />{" "}
+                  · {t("goalInvestedPart")}:{" "}
+                  <Amount
+                    minorUnits={plan.goal.investedTotalMinor}
+                    currency={currency}
+                  />
+                </p>
+              ) : null}
+
+              {!plan.goal.projectedFinishDate && plan.goal.remainingMinor > 0 ? (
+                <p className="text-xs text-muted-foreground">
+                  {t("goalNoPositiveGrowth")}
+                </p>
+              ) : null}
             </div>
           )}
         </CardContent>
@@ -529,7 +592,9 @@ export function PlanOverviewSections({
         title={
           potModalKind === "withdraw"
             ? t("potModalWithdrawTitle")
-            : t("potModalAddTitle")
+            : potModalKind === "invest"
+              ? t("potModalInvestTitle")
+              : t("potModalAddTitle")
         }
       >
         <form onSubmit={handlePotSubmit} className="space-y-4">

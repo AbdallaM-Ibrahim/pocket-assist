@@ -1,14 +1,18 @@
 import { describe, expect, it } from "vitest";
 import { computeAccountBalanceMinor } from "./accounts";
+import { MAX_AMOUNT_MINOR } from "./money";
 import {
+  assembleSafeToSpendInputs,
   computeAffordCheck,
   computeCatchUpAdjustments,
+  computeCatchUpSpendingGap,
   computeLateSalaryState,
   computeOverspendGoalDays,
   computePaydaySweepAndFloor,
   computePotAndGoalMetrics,
   computeSafeToSpend,
   computeUsualDailySpend,
+  validateCatchUpNamedSpends,
 } from "./plan";
 
 describe("plan domain rules (Milestone 4)", () => {
@@ -54,7 +58,7 @@ describe("plan domain rules (Milestone 4)", () => {
       amountMinor: 1_500_000, // 15,000 EGP
       safeToSpendMinor: sts.safeToSpendMinor,
       perDayMinor: sts.perDayMinor,
-      daysLeft: sts.daysUntilSalary,
+      daysLeft: sts.daysUntilSalary ?? 0,
       usualDailySpendMinor: 50_000, // 500 EGP/day
     });
     expect(goldCheck.verdict).toBe("short");
@@ -213,12 +217,15 @@ describe("plan domain rules (Milestone 4)", () => {
     });
 
     expect(metrics.potBalanceMinor).toBe(1_200_000);
+    expect(metrics.investedTotalMinor).toBe(0);
     expect(metrics.averageMonthlyPotGrowthMinor).toBe(1_200_000);
     expect(metrics.goalProjection).toEqual({
       name: "New home",
       targetAmountMinor: 3_600_000,
       targetDate: "2026-06-01",
       potBalanceMinor: 1_200_000,
+      investedTotalMinor: 0,
+      progressMinor: 1_200_000,
       remainingMinor: 2_400_000,
       progressPercent: 33,
       projectedFinishDate: "2026-04-30", // 60 days after 2026-03-01
@@ -306,5 +313,406 @@ describe("plan domain rules (Milestone 4)", () => {
       ],
     );
     expect(cardAfter).toBe(60_000);
+  });
+
+  it("caps payday sweep at MAX_AMOUNT_MINOR and skips sweep when incomplete", () => {
+    const capped = computePaydaySweepAndFloor({
+      isFirstPeriod: false,
+      preSalarySafeToSpendMinor: MAX_AMOUNT_MINOR + 500_000,
+      currentPotBalanceMinor: 100_000,
+      minimumMonthlySavingMinor: 200_000,
+    });
+    expect(capped.sweepMinor).toBe(MAX_AMOUNT_MINOR);
+    expect(capped.floorMinor).toBe(200_000);
+
+    const skipped = computePaydaySweepAndFloor({
+      isFirstPeriod: false,
+      preSalarySafeToSpendMinor: 500_000,
+      currentPotBalanceMinor: 100_000,
+      minimumMonthlySavingMinor: 200_000,
+      skipSweep: true,
+    });
+    expect(skipped.sweepMinor).toBe(0);
+    expect(skipped.newPotBalanceMinor).toBe(300_000);
+  });
+
+  it("separates calendar daysUntilSalary from per-day divisor, handles salary day (0 days) and no salary", () => {
+    // Salary expected today: daysUntilSalary = 0, perDayMinor = safeToSpend / 1
+    const onSalaryDay = computeSafeToSpend({
+      spendableCashMinor: 500_000,
+      potBalanceMinor: 0,
+      billsReservedMinor: 0,
+      creditOwedMinor: 0,
+      setAsidesMinor: 0,
+      todayIso: "2026-03-25",
+      nextSalaryDate: "2026-03-25",
+    });
+    expect(onSalaryDay.daysUntilSalary).toBe(0);
+    expect(onSalaryDay.perDayMinor).toBe(500_000);
+
+    // Afford check on salary day uses a 0-day horizon
+    const affordOnSalaryDay = computeAffordCheck({
+      amountMinor: 500_000,
+      safeToSpendMinor: 500_000,
+      perDayMinor: 500_000,
+      daysLeft: 0,
+      usualDailySpendMinor: 100_000,
+    });
+    expect(affordOnSalaryDay.verdict).toBe("safe");
+    expect(affordOnSalaryDay.projectedLowestMinor).toBe(0);
+
+    // No salary item: daysUntilSalary = null, perDayMinor = null
+    const noSalary = computeSafeToSpend({
+      spendableCashMinor: 500_000,
+      potBalanceMinor: 0,
+      billsReservedMinor: 0,
+      creditOwedMinor: 0,
+      setAsidesMinor: 0,
+      todayIso: "2026-03-25",
+      nextSalaryDate: null,
+    });
+    expect(noSalary.daysUntilSalary).toBeNull();
+    expect(noSalary.perDayMinor).toBeNull();
+  });
+
+  it("computes goal projection net of withdrawals, preserves progress on invest, and uses floor only before any period", () => {
+    // Before any period exists: falls back to configured floor
+    const beforePeriods = computePotAndGoalMetrics({
+      entries: [],
+      periodCount: 0,
+      minimumMonthlySavingMinor: 1_000_000,
+      goal: {
+        name: "Home",
+        targetAmountMinor: 3_000_000,
+        targetDate: "2026-12-01",
+      },
+      todayIso: "2026-03-01",
+    });
+    expect(beforePeriods.averageMonthlyPotGrowthMinor).toBe(1_000_000);
+    expect(beforePeriods.goalProjection?.projectedFinishDate).toBe("2026-05-30");
+
+    // Invest entry reduces pot balance, adds to investedTotal, keeps progress & growth intact
+    const withInvest = computePotAndGoalMetrics({
+      entries: [
+        { kind: "floor", amountMinor: 1_000_000 },
+        { kind: "invest", amountMinor: -400_000 },
+      ],
+      periodCount: 1,
+      minimumMonthlySavingMinor: 1_000_000,
+      goal: {
+        name: "Home",
+        targetAmountMinor: 3_000_000,
+        targetDate: "2026-12-01",
+      },
+      todayIso: "2026-03-01",
+    });
+    expect(withInvest.potBalanceMinor).toBe(600_000);
+    expect(withInvest.investedTotalMinor).toBe(400_000);
+    expect(withInvest.averageMonthlyPotGrowthMinor).toBe(1_000_000);
+    expect(withInvest.goalProjection?.progressMinor).toBe(1_000_000);
+    expect(withInvest.goalProjection?.remainingMinor).toBe(2_000_000);
+    expect(withInvest.goalProjection?.progressPercent).toBe(33);
+
+    // Withdrawals net against contributions; zero growth -> no projected date, behind, no overspend goal days
+    const zeroGrowth = computePotAndGoalMetrics({
+      entries: [
+        { kind: "floor", amountMinor: 1_000_000 },
+        { kind: "withdraw", amountMinor: -1_000_000 },
+      ],
+      periodCount: 1,
+      minimumMonthlySavingMinor: 1_000_000,
+      goal: {
+        name: "Home",
+        targetAmountMinor: 3_000_000,
+        targetDate: "2026-12-01",
+      },
+      todayIso: "2026-03-01",
+    });
+    expect(zeroGrowth.averageMonthlyPotGrowthMinor).toBe(0);
+    expect(zeroGrowth.goalProjection?.projectedFinishDate).toBeNull();
+    expect(zeroGrowth.goalProjection?.status).toBe("behind");
+    expect(
+      computeOverspendGoalDays(-100_000, zeroGrowth.averageMonthlyPotGrowthMinor),
+    ).toBeNull();
+  });
+
+  it("validates catch-up spending gaps and rejects named spends exceeding the gap or referencing unlisted accounts", () => {
+    expect(computeCatchUpSpendingGap("cash", 100_000, 70_000)).toBe(BigInt(30_000));
+    expect(computeCatchUpSpendingGap("cash", 100_000, 120_000)).toBe(BigInt(0));
+    expect(computeCatchUpSpendingGap("credit", 40_000, 65_000)).toBe(BigInt(25_000));
+    expect(computeCatchUpSpendingGap("credit", 40_000, 20_000)).toBe(BigInt(0));
+
+    const accounts = [
+      {
+        accountId: "cash-1",
+        type: "cash" as const,
+        calculatedBalanceMinor: 100_000,
+        enteredBalanceMinor: 80_000, // 20_000 spending gap
+      },
+    ];
+    expect(
+      validateCatchUpNamedSpends(accounts, [
+        { accountId: "cash-1", amountMinor: 20_000, categoryId: null },
+      ]),
+    ).toEqual({ ok: true });
+
+    expect(
+      validateCatchUpNamedSpends(accounts, [
+        { accountId: "cash-1", amountMinor: 20_001, categoryId: null },
+      ]),
+    ).toEqual({
+      ok: false,
+      code: "NAMED_SPEND_EXCEEDS_GAP",
+      accountId: "cash-1",
+    });
+
+    expect(
+      validateCatchUpNamedSpends(accounts, [
+        { accountId: "other-acc", amountMinor: 1_000, categoryId: null },
+      ]),
+    ).toEqual({
+      ok: false,
+      code: "SPEND_ACCOUNT_NOT_IN_LIST",
+      accountId: "other-acc",
+    });
+  });
+
+  it("assembles safe-to-spend inputs from a comprehensive mixed-currency fixture (N4, N5, N10)", () => {
+    // Today: 2026-03-10, next salary: 2026-03-25
+    const assembled = assembleSafeToSpendInputs({
+      homeCurrency: "EGP",
+      todayIso: "2026-03-10",
+      dailyRates: [{ base: "USD", quote: "EGP", rate: "50" }],
+      accounts: [
+        // 1. EGP spendable debit: 100,000 EGP
+        {
+          id: "egp-debit",
+          type: "debit",
+          currency: "EGP",
+          archived: false,
+          includeInSpendable: true,
+          balanceMinor: 10_000_000,
+          customRateToHome: null,
+        },
+        // 2. USD cash WITH custom rate (48 EGP/USD): $100 -> 4,800 EGP
+        {
+          id: "usd-custom",
+          type: "cash",
+          currency: "USD",
+          archived: false,
+          includeInSpendable: true,
+          balanceMinor: 10_000,
+          customRateToHome: "48",
+        },
+        // 3. USD cash WITHOUT custom rate (uses daily 50 EGP/USD): $100 -> 5,000 EGP
+        {
+          id: "usd-daily",
+          type: "cash",
+          currency: "USD",
+          archived: false,
+          includeInSpendable: true,
+          balanceMinor: 10_000,
+          customRateToHome: null,
+        },
+        // 4. Excluded account (not spendable): 50,000 EGP -> ignored
+        {
+          id: "egp-excluded",
+          type: "cash",
+          currency: "EGP",
+          archived: false,
+          includeInSpendable: false,
+          balanceMinor: 5_000_000,
+          customRateToHome: null,
+        },
+        // 5. Non-spendable wallet for internet bill: holds 300 EGP
+        {
+          id: "wallet-net",
+          type: "wallet",
+          currency: "EGP",
+          archived: false,
+          includeInSpendable: false,
+          balanceMinor: 30_000,
+          customRateToHome: null,
+        },
+        // 6. Spendable wallet: holds 200 EGP (counted in spendable, so its bill is reserved in full)
+        {
+          id: "wallet-spendable",
+          type: "wallet",
+          currency: "EGP",
+          archived: false,
+          includeInSpendable: true,
+          balanceMinor: 20_000,
+          customRateToHome: null,
+        },
+        // 7. Statement credit card: owes 2,000 EGP
+        {
+          id: "card-stmt",
+          type: "credit",
+          currency: "EGP",
+          archived: false,
+          includeInSpendable: false,
+          balanceMinor: 200_000,
+          customRateToHome: null,
+        },
+        // 8. Per-purchase credit card: owes 500 EGP
+        {
+          id: "card-pp",
+          type: "credit",
+          currency: "EGP",
+          archived: false,
+          includeInSpendable: false,
+          balanceMinor: 50_000,
+          customRateToHome: null,
+        },
+      ],
+      recurringItems: [
+        // Salary due 2026-03-25
+        {
+          id: "sal-1",
+          kind: "income",
+          active: true,
+          startsPeriod: true,
+          currency: "EGP",
+          expectedAmountMinor: 5_000_000,
+          intervalUnit: "month",
+          intervalCount: 1,
+          anchorDay: 25,
+          nextDueDate: "2026-03-25",
+          lastPaidDate: "2026-02-25",
+          createdOn: "2026-01-01",
+          defaultAccountId: "egp-debit",
+        },
+        // Wallet-paid bill (non-spendable wallet has 300 EGP, bill is 500 EGP -> reserves 200 EGP)
+        {
+          id: "bill-wallet",
+          kind: "bill",
+          active: true,
+          startsPeriod: false,
+          currency: "EGP",
+          expectedAmountMinor: 50_000,
+          intervalUnit: "month",
+          intervalCount: 1,
+          anchorDay: 15,
+          nextDueDate: "2026-03-15",
+          lastPaidDate: null,
+          createdOn: "2026-01-01",
+          defaultAccountId: "wallet-net",
+        },
+        // Spendable-wallet bill (wallet is in spendable cash -> reserves full 400 EGP, NOT 200)
+        {
+          id: "bill-spendable-wallet",
+          kind: "bill",
+          active: true,
+          startsPeriod: false,
+          currency: "EGP",
+          expectedAmountMinor: 40_000,
+          intervalUnit: "month",
+          intervalCount: 1,
+          anchorDay: 18,
+          nextDueDate: "2026-03-18",
+          lastPaidDate: null,
+          createdOn: "2026-01-01",
+          defaultAccountId: "wallet-spendable",
+        },
+        // Overdue bill with 3 unpaid occurrences before 2026-03-25 (Jan 12, Feb 12, Mar 12): 3 * 100 EGP = 300 EGP
+        {
+          id: "bill-overdue",
+          kind: "bill",
+          active: true,
+          startsPeriod: false,
+          currency: "EGP",
+          expectedAmountMinor: 10_000,
+          intervalUnit: "month",
+          intervalCount: 1,
+          anchorDay: 12,
+          nextDueDate: "2026-01-12",
+          lastPaidDate: null,
+          createdOn: "2025-12-01",
+          defaultAccountId: "egp-debit",
+        },
+        // Paused bill -> ignored
+        {
+          id: "bill-paused",
+          kind: "bill",
+          active: false,
+          startsPeriod: false,
+          currency: "EGP",
+          expectedAmountMinor: 99_900,
+          intervalUnit: "month",
+          intervalCount: 1,
+          anchorDay: 14,
+          nextDueDate: "2026-03-14",
+          lastPaidDate: null,
+          createdOn: "2026-01-01",
+          defaultAccountId: "egp-debit",
+        },
+        // Bill due ON salary date (2026-03-25) -> NOT before salary, so not reserved
+        {
+          id: "bill-on-salary",
+          kind: "bill",
+          active: true,
+          startsPeriod: false,
+          currency: "EGP",
+          expectedAmountMinor: 80_000,
+          intervalUnit: "month",
+          intervalCount: 1,
+          anchorDay: 25,
+          nextDueDate: "2026-03-25",
+          lastPaidDate: null,
+          createdOn: "2026-01-01",
+          defaultAccountId: "egp-debit",
+        },
+        // Yearly subscription renewing BEFORE salary (2026-03-20): $120/yr, created 2026-02-01 (1 mo accrued = $10)
+        // Must reserve full $120 = 6,000 EGP once!
+        {
+          id: "sub-renewing",
+          kind: "subscription",
+          active: true,
+          startsPeriod: false,
+          currency: "USD",
+          expectedAmountMinor: 12_000,
+          intervalUnit: "year",
+          intervalCount: 1,
+          anchorDay: 20,
+          nextDueDate: "2026-03-20",
+          lastPaidDate: null,
+          createdOn: "2026-02-01",
+          defaultAccountId: "egp-debit",
+        },
+      ],
+    });
+
+    expect(assembled.incomplete).toBe(false);
+    expect(assembled.missingRatePairs).toEqual([]);
+    // Spendable = 100,000 + 4,800 + 5,000 + 200 (spendable wallet) = 110,000 EGP = 11,000,000 minor
+    expect(assembled.spendableCashMinor).toBe(11_000_000);
+    // Credit owed = 2,000 + 500 = 2,500 EGP = 250,000 minor
+    expect(assembled.creditOwedMinor).toBe(250_000);
+    // Bills = 200 (net wallet) + 400 (spendable wallet full) + 300 (3x overdue) = 900 EGP = 90,000 minor
+    expect(assembled.billsReservedMinor).toBe(90_000);
+    // Subscription renewing before salary = full $120 * 50 = 6,000 EGP = 600,000 minor
+    expect(assembled.setAsidesMinor).toBe(600_000);
+
+    // Now test missing rate case (EUR spendable account with no EUR->EGP rate)
+    const withMissingRate = assembleSafeToSpendInputs({
+      homeCurrency: "EGP",
+      todayIso: "2026-03-10",
+      dailyRates: [],
+      accounts: [
+        {
+          id: "eur-cash",
+          type: "cash",
+          currency: "EUR",
+          archived: false,
+          includeInSpendable: true,
+          balanceMinor: 10_000,
+          customRateToHome: null,
+        },
+      ],
+      recurringItems: [],
+    });
+    expect(withMissingRate.incomplete).toBe(true);
+    expect(withMissingRate.missingRatePairs).toEqual(["EUR->EGP"]);
+    expect(withMissingRate.spendableCashMinor).toBe(0);
   });
 });

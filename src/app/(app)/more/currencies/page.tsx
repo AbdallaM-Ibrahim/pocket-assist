@@ -5,6 +5,7 @@ import { listAvailableCurrencies } from "@/server/rates";
 import {
   getCachedUserSettings,
   getLockedCurrenciesForUser,
+  isHomeCurrencyLocked,
 } from "@/server/users";
 
 export default async function CurrenciesPage() {
@@ -13,9 +14,10 @@ export default async function CurrenciesPage() {
     redirect("/sign-in");
   }
 
-  const [settings, lockedSet] = await Promise.all([
+  const [settings, lockedSet, homeCurrencyLocked] = await Promise.all([
     getCachedUserSettings(user.id),
     getLockedCurrenciesForUser(user.id),
+    isHomeCurrencyLocked(user.id),
   ]);
 
   const { currencies, fromFallback } = await listAvailableCurrencies(
@@ -36,6 +38,7 @@ export default async function CurrenciesPage() {
       initialHomeCurrency={settings.homeCurrency}
       initialActiveCurrencies={settings.activeCurrencies}
       lockedCurrencies={Array.from(lockedSet)}
+      homeCurrencyLocked={homeCurrencyLocked}
       catalog={merged}
       fromFallback={fromFallback}
     />

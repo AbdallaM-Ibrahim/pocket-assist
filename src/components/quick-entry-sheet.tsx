@@ -36,6 +36,7 @@ import type {
   ApiCategory,
   ApiPlanSummary,
   ApiRate,
+  ApiTransactionPreview,
 } from "@/lib/api-types";
 import { notifyDataChanged } from "@/lib/events";
 
@@ -117,7 +118,10 @@ function QuickEntryForm({
   const [quickEntryIds, setQuickEntryIds] = useState<string[]>([]);
   const [rates, setRates] = useState<ApiRate[]>([]);
   const [homeCurrency, setHomeCurrency] = useState("EGP");
-  const [safeToSpendMinor, setSafeToSpendMinor] = useState<number | null>(null);
+  const [previewState, setPreviewState] = useState<{
+    key: string;
+    data: ApiTransactionPreview;
+  } | null>(null);
   const [serverToday, setServerToday] = useState(todayIso);
 
   const [type, setType] = useState<"expense" | "income" | "transfer">(
@@ -188,7 +192,6 @@ function QuickEntryForm({
         setQuickEntryIds(catData.quickEntryIds);
         setRates(rateData.rates);
         if (planData) {
-          setSafeToSpendMinor(planData.safeToSpendMinor);
           setServerToday(planData.todayIso);
           setDateStr(planData.todayIso);
         }
@@ -259,80 +262,143 @@ function QuickEntryForm({
     return parseDecimalToMinorUnits(amountInput, currency) ?? 0;
   }, [amountInput, currency]);
 
-  // Compute remaining safe-to-spend after this entry (in home currency).
-  const remainingAfterEntry = useMemo(() => {
-    if (safeToSpendMinor === null || !activeAccount || parsedAmountMinor <= 0) {
+  // Compute resolved destinationAmountMinor for cross-currency transfers (used by preview + submit).
+  const resolvedDestinationAmountMinor = useMemo((): number | null => {
+    if (!isCrossCurrencyTransfer || !destAccount || parsedAmountMinor <= 0) {
       return null;
     }
-
-    const toHomeMinor = (amt: number, acc: ApiAccountOption): number | null => {
-      if (acc.currency === homeCurrency) return amt;
-      const r = resolveCurrencyPairRate({
-        fromCurrency: acc.currency,
-        toCurrency: homeCurrency,
-        homeCurrency,
-        fromAccount: acc,
-        dailyRates: rates,
-      });
-      if (!r) return null;
+    const parsedReceived = receivedInput.trim()
+      ? parseDecimalToMinorUnits(receivedInput, destAccount.currency)
+      : null;
+    if (parsedReceived && parsedReceived > 0) {
+      return parsedReceived;
+    }
+    if (rateInput === null && resolvedTransferRate) {
       try {
-        return convertMinorUnitsRational(amt, acc.currency, homeCurrency, r.rate);
+        return convertMinorUnitsRational(
+          parsedAmountMinor,
+          currency,
+          destAccount.currency,
+          resolvedTransferRate.rate,
+        );
       } catch {
         return null;
       }
-    };
-
-    const deltaHome = toHomeMinor(parsedAmountMinor, activeAccount);
-    if (deltaHome === null) return null;
-
-    if (type === "expense") {
-      // Expense reduces spendable cash (if spendable) or increases credit owed (if credit).
-      if (activeAccount.includeInSpendable || activeAccount.type === "credit") {
-        return safeToSpendMinor - deltaHome;
-      }
-      return safeToSpendMinor;
     }
-
-    if (type === "income") {
-      if (activeAccount.includeInSpendable || activeAccount.type === "credit") {
-        return safeToSpendMinor + deltaHome;
-      }
-      return safeToSpendMinor;
-    }
-
-    // Transfer: moving from spendable -> non-spendable reduces safe-to-spend
-    // (paying a credit card is neutral because cash -X and card debt -X cancel out).
-    if (type === "transfer" && destAccount) {
-      const fromSpendable = Boolean(activeAccount.includeInSpendable);
-      const toSpendable = Boolean(destAccount.includeInSpendable);
-      const toCredit = destAccount.type === "credit";
-      if (fromSpendable && !toSpendable && !toCredit) {
-        return safeToSpendMinor - deltaHome;
-      }
-      if (!fromSpendable && toSpendable) {
-        return safeToSpendMinor + deltaHome;
+    const trimmedRate = displayedRate.trim();
+    if (isValidPositiveDecimal(trimmedRate, { maxValue: MAX_RATE_VALUE })) {
+      try {
+        return convertMinorUnits(
+          parsedAmountMinor,
+          currency,
+          destAccount.currency,
+          trimmedRate,
+        );
+      } catch {
+        return null;
       }
     }
-
-    return safeToSpendMinor;
+    return null;
   }, [
-    safeToSpendMinor,
-    activeAccount,
+    isCrossCurrencyTransfer,
     destAccount,
     parsedAmountMinor,
-    type,
-    homeCurrency,
-    rates,
+    receivedInput,
+    rateInput,
+    resolvedTransferRate,
+    currency,
+    displayedRate,
   ]);
 
+  const previewRequest = useMemo(() => {
+    if (
+      loading ||
+      !activeAccount ||
+      parsedAmountMinor <= 0 ||
+      (type !== "expense" && type !== "transfer")
+    ) {
+      return null;
+    }
+    if (type === "transfer") {
+      if (!destAccount || destAccount.id === activeAccount.id) {
+        return null;
+      }
+      if (isCrossCurrencyTransfer && !resolvedDestinationAmountMinor) {
+        return null;
+      }
+    }
+    const body = {
+      accountId: activeAccount.id,
+      type,
+      amountMinor: parsedAmountMinor,
+      occurredOn: dateStr,
+      destinationAccountId: type === "transfer" ? destAccount?.id : null,
+      destinationAmountMinor:
+        type === "transfer" && isCrossCurrencyTransfer
+          ? resolvedDestinationAmountMinor
+          : null,
+    };
+    return { key: JSON.stringify(body), body };
+  }, [
+    loading,
+    activeAccount,
+    destAccount,
+    type,
+    parsedAmountMinor,
+    dateStr,
+    isCrossCurrencyTransfer,
+    resolvedDestinationAmountMinor,
+  ]);
+
+  // N3: Debounced, cancellable server dry-run preview for every expense and transfer.
+  useEffect(() => {
+    if (!previewRequest) {
+      return;
+    }
+
+    const { key, body } = previewRequest;
+    const controller = new AbortController();
+    const timer = window.setTimeout(async () => {
+      try {
+        const res = await fetch("/api/v1/transactions/preview", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          signal: controller.signal,
+          body: JSON.stringify(body),
+        });
+        if (!res.ok || controller.signal.aborted) {
+          return;
+        }
+        const data = (await res.json()) as ApiTransactionPreview;
+        if (!controller.signal.aborted) {
+          setPreviewState({ key, data });
+        }
+      } catch (err) {
+        if (err instanceof DOMException && err.name === "AbortError") return;
+      }
+    }, 250);
+
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
+  }, [previewRequest]);
+
+  const preview =
+    previewRequest && previewState && previewState.key === previewRequest.key
+      ? previewState.data
+      : null;
+
+  const remainingAfterEntry =
+    preview && !preview.incomplete ? preview.safeToSpendAfterMinor : null;
+
+  // N3: Show two-tap overspend warning whenever returned safe-to-spend is negative
+  // and strictly lower than the current safe-to-spend.
   const wouldOverspend =
-    remainingAfterEntry !== null &&
-    remainingAfterEntry < 0 &&
-    (type === "expense" ||
-      (type === "transfer" &&
-        Boolean(activeAccount?.includeInSpendable) &&
-        !destAccount?.includeInSpendable &&
-        destAccount?.type !== "credit"));
+    preview !== null &&
+    !preview.incomplete &&
+    preview.safeToSpendAfterMinor < 0 &&
+    preview.safeToSpendAfterMinor < preview.currentSafeToSpendMinor;
 
   const topCategories = useMemo(() => {
     const map = new Map(categories.map((c) => [c.id, c]));
@@ -447,11 +513,53 @@ function QuickEntryForm({
   const handleSourceAccountChange = (nextAccountId: string) => {
     setAccountId(nextAccountId);
     setOverspendConfirmed(false);
+    const nextSource = accounts.find((a) => a.id === nextAccountId) ?? null;
+    let nextDest = destAccount;
     if (nextAccountId === destinationAccountId) {
-      const nextDest = accounts.find((a) => a.id !== nextAccountId)?.id ?? "";
-      setDestinationAccountId(nextDest);
+      nextDest = accounts.find((a) => a.id !== nextAccountId) ?? null;
+      setDestinationAccountId(nextDest?.id ?? "");
     }
     setRateInput(null);
+    // U1: Reset received amount and rate using the NEW source account.
+    if (
+      type === "transfer" &&
+      nextSource &&
+      nextDest &&
+      nextSource.currency !== nextDest.currency &&
+      amountInput
+    ) {
+      const nextMinor = parseDecimalToMinorUnits(
+        amountInput,
+        nextSource.currency,
+      );
+      const nextRate = resolveCurrencyPairRate({
+        fromCurrency: nextSource.currency,
+        toCurrency: nextDest.currency,
+        homeCurrency,
+        fromAccount: nextSource,
+        toAccount: nextDest,
+        dailyRates: rates,
+      });
+      if (nextMinor && nextMinor > 0 && nextRate) {
+        try {
+          const destMinor = convertMinorUnitsRational(
+            nextMinor,
+            nextSource.currency,
+            nextDest.currency,
+            nextRate.rate,
+          );
+          setReceivedInput(
+            minorUnitsToDecimalString(
+              destMinor,
+              getCurrencyFractionDigits(nextDest.currency),
+            ),
+          );
+          return;
+        } catch {
+          // fall through to clear
+        }
+      }
+    }
     setReceivedInput("");
   };
 
@@ -603,13 +711,6 @@ function QuickEntryForm({
       </div>
     );
   }
-
-  const remainingFormatted =
-    remainingAfterEntry !== null
-      ? hideAmounts
-        ? tAmount("hiddenLabel")
-        : formatMoney(remainingAfterEntry, homeCurrency, locale)
-      : null;
 
   return (
     <form onSubmit={handleSubmit} className="space-y-5">
@@ -893,16 +994,19 @@ function QuickEntryForm({
         </div>
       ) : null}
 
-      {/* Milestone 4: Inline overspend warning requiring a second tap */}
+      {/* N3 + U2: Inline overspend warning using Amount component */}
       {wouldOverspend && overspendConfirmed && remainingAfterEntry !== null ? (
         <div
           role="alert"
           className="rounded-xl border border-destructive/40 bg-destructive/10 px-4 py-3 text-sm text-destructive"
         >
-          {t("overspendWarning", {
-            shortfall: hideAmounts
-              ? tAmount("hiddenLabel")
-              : formatMoney(-remainingAfterEntry, homeCurrency, locale),
+          {t.rich("overspendWarning", {
+            shortfall: () => (
+              <Amount
+                minorUnits={-remainingAfterEntry}
+                currency={homeCurrency}
+              />
+            ),
           })}
         </div>
       ) : null}
@@ -924,8 +1028,15 @@ function QuickEntryForm({
           ? t("saving")
           : wouldOverspend && overspendConfirmed
             ? t("saveAnyway")
-            : remainingFormatted !== null
-              ? t("saveWithRemaining", { amount: remainingFormatted })
+            : remainingAfterEntry !== null
+              ? t.rich("saveWithRemaining", {
+                  amount: () => (
+                    <Amount
+                      minorUnits={remainingAfterEntry}
+                      currency={homeCurrency}
+                    />
+                  ),
+                })
               : t("save")}
       </Button>
     </form>

@@ -38,7 +38,7 @@ export function PaydayPlanSheet({
       {plan ? (
         <PaydayPlanForm
           key={plan.period.id}
-          plan={plan}
+          initialPlan={plan}
           homeCurrency={homeCurrency}
           onClose={onClose}
         />
@@ -48,11 +48,11 @@ export function PaydayPlanSheet({
 }
 
 function PaydayPlanForm({
-  plan,
+  initialPlan,
   homeCurrency,
   onClose,
 }: {
-  plan: ApiPaydayPlan;
+  initialPlan: ApiPaydayPlan;
   homeCurrency: string;
   onClose: () => void;
 }) {
@@ -62,44 +62,68 @@ function PaydayPlanForm({
   const idPrefix = useId();
 
   const digits = getCurrencyFractionDigits(homeCurrency);
+  const [snapshot, setSnapshot] = useState<ApiPaydayPlan>(initialPlan);
   const [savingInput, setSavingInput] = useState(() =>
-    minorUnitsToDecimalString(plan.savingMinor, digits),
+    minorUnitsToDecimalString(initialPlan.savingMinor, digits),
   );
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const parsedSavingMinor = parseDecimalToMinorUnits(savingInput, homeCurrency);
-  const deltaSaving =
-    parsedSavingMinor !== null ? parsedSavingMinor - plan.savingMinor : 0;
-  const adjustedSafeToSpendMinor = plan.safeToSpendAfterMinor - deltaSaving;
+  const trimmedInput = savingInput.trim();
+  const parsedSavingMinor =
+    trimmedInput.length > 0
+      ? parseDecimalToMinorUnits(trimmedInput, homeCurrency)
+      : null;
+  const isInvalidSaving =
+    trimmedInput.length === 0 ||
+    parsedSavingMinor === null ||
+    parsedSavingMinor < 0;
   const savingChanged =
-    parsedSavingMinor !== null && parsedSavingMinor !== plan.savingMinor;
+    !isInvalidSaving && parsedSavingMinor !== snapshot.savingMinor;
 
   async function handleUpdateSaving(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
+    setError(null);
+
+    // N2: Clearing the saving field must show a validation error, not close the sheet.
+    if (isInvalidSaving || parsedSavingMinor === null) {
+      setError(t("validationSavingRequired"));
+      return;
+    }
+
     if (!savingChanged) {
       onClose();
       return;
     }
-    if (parsedSavingMinor === null || parsedSavingMinor < 0) {
-      setError(t("validationAmount"));
-      return;
-    }
-    setError(null);
+
     setSaving(true);
     try {
-      const res = await fetch(`/api/v1/periods/${plan.period.id}`, {
+      const res = await fetch(`/api/v1/periods/${snapshot.period.id}`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ savingMinor: parsedSavingMinor }),
       });
       if (!res.ok) {
+        const data = (await res.json().catch(() => null)) as {
+          code?: string;
+        } | null;
+        if (data?.code === "INSUFFICIENT_POT_BALANCE") {
+          setError(t("paydaySavingInsufficientError"));
+          return;
+        }
         setError(tCommon("errorGeneric"));
         return;
       }
+
+      const data = (await res.json()) as { paydayPlan?: ApiPaydayPlan };
+      if (data.paydayPlan) {
+        setSnapshot(data.paydayPlan);
+        setSavingInput(
+          minorUnitsToDecimalString(data.paydayPlan.savingMinor, digits),
+        );
+      }
       notifyDataChanged();
       router.refresh();
-      onClose();
     } catch {
       setError(tCommon("errorGeneric"));
     } finally {
@@ -107,26 +131,44 @@ function PaydayPlanForm({
     }
   }
 
+  const savingInputId = `${idPrefix}-saving`;
+  const savingErrorId = `${idPrefix}-saving-err`;
+
   return (
-    <form onSubmit={handleUpdateSaving} className="space-y-5">
+    <form onSubmit={handleUpdateSaving} noValidate className="space-y-5">
       <p className="text-sm text-muted-foreground">{t("paydaySubtitle")}</p>
 
+      {snapshot.sweepSkippedIncomplete ? (
+        <div
+          role="status"
+          className="rounded-xl border border-border bg-muted/50 px-4 py-3 text-xs text-muted-foreground"
+        >
+          {t("paydaySweepSkippedIncomplete", {
+            pairs: snapshot.missingRatePairs.join(", "),
+          })}
+        </div>
+      ) : null}
+
+      {/* N2: Renders the exact server snapshot without client-side arithmetic */}
       <dl className="divide-y divide-border rounded-xl border border-border bg-muted/20 px-4">
         <div className="flex items-center justify-between gap-4 py-3 text-sm">
           <dt className="text-muted-foreground">{t("paydaySalary")}</dt>
           <dd className="font-semibold">
             <Amount
-              minorUnits={plan.salaryAmountHomeMinor}
+              minorUnits={snapshot.salaryAmountHomeMinor}
               currency={homeCurrency}
             />
           </dd>
         </div>
 
-        {plan.sweptMinor !== 0 ? (
+        {snapshot.sweptMinor !== 0 ? (
           <div className="flex items-center justify-between gap-4 py-3 text-sm">
             <dt className="text-muted-foreground">{t("paydaySwept")}</dt>
             <dd className="font-medium">
-              <Amount minorUnits={plan.sweptMinor} currency={homeCurrency} />
+              <Amount
+                minorUnits={snapshot.sweptMinor}
+                currency={homeCurrency}
+              />
             </dd>
           </div>
         ) : null}
@@ -135,7 +177,7 @@ function PaydayPlanForm({
           <dt className="text-muted-foreground">{t("paydayBills")}</dt>
           <dd className="font-medium">
             <Amount
-              minorUnits={plan.billsReservedMinor}
+              minorUnits={snapshot.billsReservedMinor}
               currency={homeCurrency}
             />
           </dd>
@@ -144,14 +186,20 @@ function PaydayPlanForm({
         <div className="flex items-center justify-between gap-4 py-3 text-sm">
           <dt className="text-muted-foreground">{t("paydayCard")}</dt>
           <dd className="font-medium">
-            <Amount minorUnits={plan.creditOwedMinor} currency={homeCurrency} />
+            <Amount
+              minorUnits={snapshot.creditOwedMinor}
+              currency={homeCurrency}
+            />
           </dd>
         </div>
 
         <div className="flex items-center justify-between gap-4 py-3 text-sm">
           <dt className="text-muted-foreground">{t("paydaySetAsides")}</dt>
           <dd className="font-medium">
-            <Amount minorUnits={plan.setAsidesMinor} currency={homeCurrency} />
+            <Amount
+              minorUnits={snapshot.setAsidesMinor}
+              currency={homeCurrency}
+            />
           </dd>
         </div>
 
@@ -159,7 +207,7 @@ function PaydayPlanForm({
           <dt className="text-muted-foreground">{t("paydaySaving")}</dt>
           <dd className="font-medium">
             <Amount
-              minorUnits={parsedSavingMinor ?? plan.savingMinor}
+              minorUnits={snapshot.savingMinor}
               currency={homeCurrency}
             />
           </dd>
@@ -169,7 +217,7 @@ function PaydayPlanForm({
           <dt>{t("paydaySafeToSpend")}</dt>
           <dd>
             <Amount
-              minorUnits={adjustedSafeToSpendMinor}
+              minorUnits={snapshot.safeToSpendAfterMinor}
               currency={homeCurrency}
             />
           </dd>
@@ -177,25 +225,26 @@ function PaydayPlanForm({
       </dl>
 
       <div className="space-y-1.5">
-        <label
-          htmlFor={`${idPrefix}-saving`}
-          className="block text-sm font-medium"
-        >
+        <label htmlFor={savingInputId} className="block text-sm font-medium">
           {t("paydayAdjustSaving", { currency: homeCurrency })}
         </label>
         <AmountInput
-          id={`${idPrefix}-saving`}
+          id={savingInputId}
           value={savingInput}
-          onChange={(e) => setSavingInput(e.target.value)}
+          aria-invalid={error ? "true" : "false"}
+          aria-describedby={error ? savingErrorId : undefined}
+          onChange={(e) => {
+            setSavingInput(e.target.value);
+            if (error) setError(null);
+          }}
           className="min-h-11 text-base"
         />
+        {error ? (
+          <p id={savingErrorId} role="alert" className="text-sm text-destructive">
+            {error}
+          </p>
+        ) : null}
       </div>
-
-      {error ? (
-        <p role="alert" className="text-sm text-destructive">
-          {error}
-        </p>
-      ) : null}
 
       <div className="flex justify-end gap-2 pt-2">
         <Button type="submit" disabled={saving}>

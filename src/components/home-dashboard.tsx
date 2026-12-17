@@ -1,15 +1,13 @@
 "use client";
 
 import Link from "next/link";
-import { useLocale, useTranslations } from "next-intl";
+import { useTranslations } from "next-intl";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Amount } from "@/components/amount";
-import { useHideAmounts } from "@/components/hide-amounts-provider";
 import { HomeUpcoming } from "@/components/home-upcoming";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { ModalDialog } from "@/components/ui/modal-dialog";
-import { formatMoney } from "@/domain/money";
 import type {
   ApiAccountOption,
   ApiPlanSummary,
@@ -32,10 +30,7 @@ export function HomeDashboard({
   accounts,
   rates,
 }: HomeDashboardProps) {
-  const locale = useLocale();
-  const { hideAmounts } = useHideAmounts();
   const t = useTranslations("home");
-  const tAmount = useTranslations("amount");
 
   const [plan, setPlan] = useState<ApiPlanSummary>(initialPlan);
   const [breakdownOpen, setBreakdownOpen] = useState(false);
@@ -68,10 +63,8 @@ export function HomeDashboard({
   }, [reloadPlan]);
 
   const currency = plan.homeCurrency;
-  const isOverspent = plan.safeToSpendMinor < 0;
-  const perDayFormatted = hideAmounts
-    ? tAmount("hiddenLabel")
-    : formatMoney(plan.perDayMinor, currency, locale);
+  const isIncomplete = plan.incomplete;
+  const isOverspent = !isIncomplete && plan.safeToSpendMinor < 0;
 
   const chips = [
     { key: "bills", label: t("chipBills"), amount: plan.breakdown.billsReservedMinor },
@@ -92,19 +85,49 @@ export function HomeDashboard({
             className={cn(
               "text-5xl font-semibold tracking-tight sm:text-6xl",
               isOverspent && "text-destructive",
+              isIncomplete && "text-muted-foreground",
             )}
           >
-            <Amount minorUnits={plan.safeToSpendMinor} currency={currency} />
+            {isIncomplete ? (
+              <span>{t("incompleteHeroLabel")}</span>
+            ) : (
+              <Amount minorUnits={plan.safeToSpendMinor} currency={currency} />
+            )}
           </div>
-          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 pt-1 text-sm text-muted-foreground">
-            <span>{t("perDayCaption", { amount: perDayFormatted })}</span>
-            <span aria-hidden="true">·</span>
-            <span>
-              {plan.nextSalary
-                ? t("daysToSalary", { days: plan.daysUntilSalary })
-                : t("noSalarySet")}
-            </span>
-          </div>
+          {isIncomplete ? (
+            <p role="status" className="pt-1 text-sm text-muted-foreground">
+              {t("incompleteHeroNote", {
+                pairs: plan.missingRatePairs.join(", "),
+              })}
+            </p>
+          ) : (
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 pt-1 text-sm text-muted-foreground">
+              {plan.nextSalary && plan.perDayMinor !== null ? (
+                <>
+                  <span>
+                    {t.rich("perDayCaption", {
+                      amount: () => (
+                        <Amount
+                          minorUnits={plan.perDayMinor!}
+                          currency={currency}
+                        />
+                      ),
+                    })}
+                  </span>
+                  <span aria-hidden="true">·</span>
+                </>
+              ) : null}
+              <span>
+                {!plan.nextSalary || plan.daysUntilSalary === null
+                  ? t("noSalarySet")
+                  : plan.daysUntilSalary === 0
+                    ? t("salaryExpectedToday")
+                    : plan.daysUntilSalary > 0
+                      ? t("daysToSalary", { days: plan.daysUntilSalary })
+                      : t("lateSalaryTitle", { days: -plan.daysUntilSalary })}
+              </span>
+            </div>
+          )}
         </div>
 
         {/* Overspend goal-days notice */}

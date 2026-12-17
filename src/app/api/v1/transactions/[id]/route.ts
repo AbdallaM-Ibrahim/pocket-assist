@@ -116,11 +116,11 @@ export async function DELETE(
     );
   }
 
-  const deleted = await deleteTransaction(auth.user.id, id);
-  if (!deleted) {
+  const result = await deleteTransaction(auth.user.id, id);
+  if (!result.ok) {
     return NextResponse.json(
-      { error: "Transaction not found" },
-      { status: 404 },
+      { error: result.error, code: result.code },
+      { status: result.status },
     );
   }
 

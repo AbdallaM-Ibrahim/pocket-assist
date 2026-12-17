@@ -48,18 +48,18 @@ export function OnboardingWizard({
 
   const [step, setStep] = useState<1 | 2 | 3>(1);
 
-  // Step 1: sensible defaults (Main bank debit + Cash wallet)
-  const [accounts, setAccounts] = useState<AccountDraft[]>([
+  // U2: Default account names come from messages.
+  const [accounts, setAccounts] = useState<AccountDraft[]>(() => [
     {
       key: "default-debit",
-      name: "Main bank",
+      name: t("defaultAccountBank"),
       type: "debit",
       currency: homeCurrency,
       balanceInput: "0",
     },
     {
       key: "default-cash",
-      name: "Cash",
+      name: t("defaultAccountCash"),
       type: "cash",
       currency: homeCurrency,
       balanceInput: "0",
@@ -67,7 +67,7 @@ export function OnboardingWizard({
   ]);
 
   // Step 2: Salary
-  const [salaryName, setSalaryName] = useState(t("salaryDefaultName"));
+  const [salaryName, setSalaryName] = useState(() => t("salaryDefaultName"));
   const [salaryCurrency, setSalaryCurrency] = useState(homeCurrency);
   const [salaryAmountInput, setSalaryAmountInput] = useState("");
   const [salaryDay, setSalaryDay] = useState("25");
@@ -83,10 +83,27 @@ export function OnboardingWizard({
   );
 
   const [submitting, setSubmitting] = useState(false);
+  const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
   const [error, setError] = useState<string | null>(null);
+
+  function clearFieldError(fieldId: string) {
+    setFieldErrors((prev) => {
+      if (!(fieldId in prev)) return prev;
+      const next = { ...prev };
+      delete next[fieldId];
+      return next;
+    });
+  }
+
+  function focusField(fieldId: string) {
+    requestAnimationFrame(() => {
+      document.getElementById(fieldId)?.focus();
+    });
+  }
 
   function goToStep(nextStep: 1 | 2 | 3) {
     setError(null);
+    setFieldErrors({});
     setStep(nextStep);
     requestAnimationFrame(() => {
       stepHeadingRef.current?.focus();
@@ -94,37 +111,66 @@ export function OnboardingWizard({
   }
 
   function validateStep1(): boolean {
+    const nextErrors: Record<string, string> = {};
+    let firstInvalidId: string | null = null;
+    const record = (fieldId: string, msg: string) => {
+      if (!nextErrors[fieldId]) nextErrors[fieldId] = msg;
+      if (!firstInvalidId) firstInvalidId = fieldId;
+    };
+
     if (accounts.length === 0) {
       setError(t("validationAccounts"));
       return false;
     }
-    for (const acc of accounts) {
+
+    for (let idx = 0; idx < accounts.length; idx++) {
+      const acc = accounts[idx];
+      const nameId = `${idPrefix}-acc-name-${idx}`;
+      const balId = `${idPrefix}-acc-bal-${idx}`;
       if (!acc.name.trim()) {
-        setError(t("validationAccounts"));
-        return false;
+        record(nameId, t("validationAccountName"));
       }
       const minor = parseDecimalToMinorUnits(acc.balanceInput, acc.currency);
       if (minor === null) {
-        setError(t("validationAccounts"));
-        return false;
+        record(balId, t("validationAccountBalance"));
       }
     }
+
+    if (Object.keys(nextErrors).length > 0) {
+      setFieldErrors(nextErrors);
+      if (firstInvalidId) focusField(firstInvalidId);
+      return false;
+    }
+    setFieldErrors({});
     return true;
   }
 
   function validateStep2(): boolean {
+    const nextErrors: Record<string, string> = {};
+    let firstInvalidId: string | null = null;
+    const record = (fieldId: string, msg: string) => {
+      if (!nextErrors[fieldId]) nextErrors[fieldId] = msg;
+      if (!firstInvalidId) firstInvalidId = fieldId;
+    };
+
+    const amtId = `${idPrefix}-sal-amt`;
+    const dayId = `${idPrefix}-sal-day`;
     const minor = parseDecimalToMinorUnits(salaryAmountInput, salaryCurrency);
     const dayNum = Number(salaryDay);
-    if (
-      !minor ||
-      minor <= 0 ||
-      !Number.isInteger(dayNum) ||
-      dayNum < 1 ||
-      dayNum > 31
-    ) {
-      setError(t("validationSalary"));
+
+    if (!minor || minor <= 0) {
+      record(amtId, t("validationSalaryAmount"));
+    }
+    if (!Number.isInteger(dayNum) || dayNum < 1 || dayNum > 31) {
+      record(dayId, t("validationSalaryDay"));
+    }
+
+    if (Object.keys(nextErrors).length > 0) {
+      setFieldErrors(nextErrors);
+      if (firstInvalidId) focusField(firstInvalidId);
       return false;
     }
+    setFieldErrors({});
     return true;
   }
 
@@ -132,17 +178,20 @@ export function OnboardingWizard({
     e.preventDefault();
     setError(null);
 
-    if (!validateStep1() || !validateStep2()) {
-      return;
-    }
+    const nextErrors: Record<string, string> = {};
+    let firstInvalidId: string | null = null;
+    const record = (fieldId: string, msg: string) => {
+      if (!nextErrors[fieldId]) nextErrors[fieldId] = msg;
+      if (!firstInvalidId) firstInvalidId = fieldId;
+    };
 
+    const minSaveId = `${idPrefix}-min-save`;
     const minSavingMinor = parseDecimalToMinorUnits(
       minSavingInput || "0",
       homeCurrency,
     );
     if (minSavingMinor === null || minSavingMinor < 0) {
-      setError(tCommon("errorGeneric"));
-      return;
+      record(minSaveId, t("validationMinSaving"));
     }
 
     let goalPayload: {
@@ -152,25 +201,38 @@ export function OnboardingWizard({
     } | null = null;
 
     if (includeGoal) {
+      const goalNameId = `${idPrefix}-goal-name`;
+      const goalAmtId = `${idPrefix}-goal-amt`;
+      const goalDateId = `${idPrefix}-goal-date`;
       const targetMinor = parseDecimalToMinorUnits(
         goalTargetInput,
         homeCurrency,
       );
-      if (
-        !goalName.trim() ||
-        !targetMinor ||
-        targetMinor <= 0 ||
-        !goalTargetDate
-      ) {
-        setError(t("validationGoal"));
-        return;
+      if (!goalName.trim()) {
+        record(goalNameId, t("validationGoalName"));
       }
-      goalPayload = {
-        name: goalName.trim(),
-        targetAmountMinor: targetMinor,
-        targetDate: goalTargetDate,
-      };
+      if (!targetMinor || targetMinor <= 0) {
+        record(goalAmtId, t("validationGoalAmount"));
+      }
+      if (!goalTargetDate) {
+        record(goalDateId, t("validationGoalDate"));
+      }
+      if (goalName.trim() && targetMinor && targetMinor > 0 && goalTargetDate) {
+        goalPayload = {
+          name: goalName.trim(),
+          targetAmountMinor: targetMinor,
+          targetDate: goalTargetDate,
+        };
+      }
     }
+
+    if (Object.keys(nextErrors).length > 0 || minSavingMinor === null) {
+      setFieldErrors(nextErrors);
+      if (firstInvalidId) focusField(firstInvalidId);
+      return;
+    }
+
+    setFieldErrors({});
 
     const accountsPayload = accounts.map((acc) => ({
       name: acc.name.trim(),
@@ -236,146 +298,176 @@ export function OnboardingWizard({
         <Card>
           <CardHeader>
             <div ref={stepHeadingRef} tabIndex={-1}>
-              <CardTitle className="text-lg">
-                {t("step1Title")}
-              </CardTitle>
+              <CardTitle className="text-lg">{t("step1Title")}</CardTitle>
             </div>
             <CardDescription>{t("step1Description")}</CardDescription>
           </CardHeader>
           <CardContent className="space-y-4">
-            {accounts.map((acc, idx) => (
-              <div
-                key={acc.key}
-                className="space-y-3 rounded-xl border border-border bg-muted/20 p-4"
-              >
-                <div className="grid gap-3 sm:grid-cols-2">
-                  <div className="space-y-1.5">
-                    <label
-                      htmlFor={`${idPrefix}-acc-name-${idx}`}
-                      className="block text-xs font-medium"
-                    >
-                      {tAccounts("nameLabel")}
-                    </label>
-                    <Input
-                      id={`${idPrefix}-acc-name-${idx}`}
-                      type="text"
-                      required
-                      maxLength={100}
-                      value={acc.name}
-                      onChange={(e) =>
-                        setAccounts((prev) =>
-                          prev.map((item) =>
-                            item.key === acc.key
-                              ? { ...item, name: e.target.value }
-                              : item,
-                          ),
-                        )
-                      }
-                      className="min-h-11 text-base"
-                    />
-                  </div>
-                  <div className="space-y-1.5">
-                    <label
-                      htmlFor={`${idPrefix}-acc-type-${idx}`}
-                      className="block text-xs font-medium"
-                    >
-                      {tAccounts("typeLabel")}
-                    </label>
-                    <select
-                      id={`${idPrefix}-acc-type-${idx}`}
-                      value={acc.type}
-                      onChange={(e) =>
-                        setAccounts((prev) =>
-                          prev.map((item) =>
-                            item.key === acc.key
-                              ? { ...item, type: e.target.value as AccountType }
-                              : item,
-                          ),
-                        )
-                      }
-                      className="flex min-h-11 w-full rounded-lg border border-input bg-background px-3 py-2 text-base text-foreground"
-                    >
-                      <option value="debit">{tAccounts("typeDebit")}</option>
-                      <option value="cash">{tAccounts("typeCash")}</option>
-                      <option value="credit">{tAccounts("typeCredit")}</option>
-                      <option value="wallet">{tAccounts("typeWallet")}</option>
-                    </select>
-                  </div>
-                </div>
+            {accounts.map((acc, idx) => {
+              const nameId = `${idPrefix}-acc-name-${idx}`;
+              const nameErrId = `${nameId}-err`;
+              const balId = `${idPrefix}-acc-bal-${idx}`;
+              const balErrId = `${balId}-err`;
+              const nameErr = fieldErrors[nameId];
+              const balErr = fieldErrors[balId];
 
-                <div className="flex flex-wrap items-end gap-3">
-                  <div className="w-28 space-y-1.5">
-                    <label
-                      htmlFor={`${idPrefix}-acc-curr-${idx}`}
-                      className="block text-xs font-medium"
-                    >
-                      {tAccounts("currencyLabel")}
-                    </label>
-                    <select
-                      id={`${idPrefix}-acc-curr-${idx}`}
-                      value={acc.currency}
-                      onChange={(e) =>
-                        setAccounts((prev) =>
-                          prev.map((item) =>
-                            item.key === acc.key
-                              ? { ...item, currency: e.target.value }
-                              : item,
-                          ),
-                        )
-                      }
-                      className="flex min-h-11 w-full rounded-lg border border-input bg-background px-3 py-2 font-mono text-base uppercase text-foreground"
-                    >
-                      {activeCurrencies.map((code) => (
-                        <option key={code} value={code}>
-                          {code}
+              return (
+                <div
+                  key={acc.key}
+                  className="space-y-3 rounded-xl border border-border bg-muted/20 p-4"
+                >
+                  <div className="grid gap-3 sm:grid-cols-2">
+                    <div className="space-y-1.5">
+                      <label
+                        htmlFor={nameId}
+                        className="block text-xs font-medium"
+                      >
+                        {tAccounts("nameLabel")}
+                      </label>
+                      <Input
+                        id={nameId}
+                        type="text"
+                        required
+                        maxLength={100}
+                        value={acc.name}
+                        aria-invalid={nameErr ? "true" : "false"}
+                        aria-describedby={nameErr ? nameErrId : undefined}
+                        onChange={(e) => {
+                          setAccounts((prev) =>
+                            prev.map((item) =>
+                              item.key === acc.key
+                                ? { ...item, name: e.target.value }
+                                : item,
+                            ),
+                          );
+                          clearFieldError(nameId);
+                        }}
+                        className="min-h-11 text-base"
+                      />
+                      {nameErr ? (
+                        <p id={nameErrId} className="text-xs text-destructive">
+                          {nameErr}
+                        </p>
+                      ) : null}
+                    </div>
+                    <div className="space-y-1.5">
+                      <label
+                        htmlFor={`${idPrefix}-acc-type-${idx}`}
+                        className="block text-xs font-medium"
+                      >
+                        {tAccounts("typeLabel")}
+                      </label>
+                      <select
+                        id={`${idPrefix}-acc-type-${idx}`}
+                        value={acc.type}
+                        onChange={(e) =>
+                          setAccounts((prev) =>
+                            prev.map((item) =>
+                              item.key === acc.key
+                                ? {
+                                    ...item,
+                                    type: e.target.value as AccountType,
+                                  }
+                                : item,
+                            ),
+                          )
+                        }
+                        className="flex min-h-11 w-full rounded-lg border border-input bg-background px-3 py-2 text-base text-foreground"
+                      >
+                        <option value="debit">{tAccounts("typeDebit")}</option>
+                        <option value="cash">{tAccounts("typeCash")}</option>
+                        <option value="credit">
+                          {tAccounts("typeCredit")}
                         </option>
-                      ))}
-                    </select>
+                        <option value="wallet">
+                          {tAccounts("typeWallet")}
+                        </option>
+                      </select>
+                    </div>
                   </div>
 
-                  <div className="min-w-0 flex-1 space-y-1.5">
-                    <label
-                      htmlFor={`${idPrefix}-acc-bal-${idx}`}
-                      className="block text-xs font-medium"
-                    >
-                      {acc.type === "credit"
-                        ? tAccounts("openingBalanceCreditLabel")
-                        : tAccounts("openingBalanceLabel")}
-                    </label>
-                    <AmountInput
-                      id={`${idPrefix}-acc-bal-${idx}`}
-                      value={acc.balanceInput}
-                      onChange={(e) =>
-                        setAccounts((prev) =>
-                          prev.map((item) =>
-                            item.key === acc.key
-                              ? { ...item, balanceInput: e.target.value }
-                              : item,
-                          ),
-                        )
-                      }
-                      className="min-h-11 text-base"
-                    />
-                  </div>
+                  <div className="flex flex-wrap items-end gap-3">
+                    <div className="w-28 space-y-1.5">
+                      <label
+                        htmlFor={`${idPrefix}-acc-curr-${idx}`}
+                        className="block text-xs font-medium"
+                      >
+                        {tAccounts("currencyLabel")}
+                      </label>
+                      <select
+                        id={`${idPrefix}-acc-curr-${idx}`}
+                        value={acc.currency}
+                        onChange={(e) =>
+                          setAccounts((prev) =>
+                            prev.map((item) =>
+                              item.key === acc.key
+                                ? { ...item, currency: e.target.value }
+                                : item,
+                            ),
+                          )
+                        }
+                        className="flex min-h-11 w-full rounded-lg border border-input bg-background px-3 py-2 font-mono text-base uppercase text-foreground"
+                      >
+                        {activeCurrencies.map((code) => (
+                          <option key={code} value={code}>
+                            {code}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
 
-                  {accounts.length > 1 ? (
-                    <Button
-                      type="button"
-                      size="icon"
-                      variant="ghost"
-                      aria-label={t("removeAccount")}
-                      onClick={() =>
-                        setAccounts((prev) =>
-                          prev.filter((item) => item.key !== acc.key),
-                        )
-                      }
-                    >
-                      <Trash2 className="size-4" aria-hidden="true" />
-                    </Button>
-                  ) : null}
+                    <div className="min-w-0 flex-1 space-y-1.5">
+                      <label
+                        htmlFor={balId}
+                        className="block text-xs font-medium"
+                      >
+                        {acc.type === "credit"
+                          ? tAccounts("openingBalanceCreditLabel")
+                          : tAccounts("openingBalanceLabel")}
+                      </label>
+                      <AmountInput
+                        id={balId}
+                        value={acc.balanceInput}
+                        aria-invalid={balErr ? "true" : "false"}
+                        aria-describedby={balErr ? balErrId : undefined}
+                        onChange={(e) => {
+                          setAccounts((prev) =>
+                            prev.map((item) =>
+                              item.key === acc.key
+                                ? { ...item, balanceInput: e.target.value }
+                                : item,
+                            ),
+                          );
+                          clearFieldError(balId);
+                        }}
+                        className="min-h-11 text-base"
+                      />
+                      {balErr ? (
+                        <p id={balErrId} className="text-xs text-destructive">
+                          {balErr}
+                        </p>
+                      ) : null}
+                    </div>
+
+                    {accounts.length > 1 ? (
+                      <Button
+                        type="button"
+                        size="icon"
+                        variant="ghost"
+                        aria-label={t("removeAccount")}
+                        onClick={() =>
+                          setAccounts((prev) =>
+                            prev.filter((item) => item.key !== acc.key),
+                          )
+                        }
+                      >
+                        <Trash2 className="size-4" aria-hidden="true" />
+                      </Button>
+                    ) : null}
+                  </div>
                 </div>
-              </div>
-            ))}
+              );
+            })}
 
             <Button
               type="button"
@@ -424,9 +516,7 @@ export function OnboardingWizard({
         <Card>
           <CardHeader>
             <div ref={stepHeadingRef} tabIndex={-1}>
-              <CardTitle className="text-lg">
-                {t("step2Title")}
-              </CardTitle>
+              <CardTitle className="text-lg">{t("step2Title")}</CardTitle>
             </div>
             <CardDescription>{t("step2Description")}</CardDescription>
           </CardHeader>
@@ -481,10 +571,29 @@ export function OnboardingWizard({
                   id={`${idPrefix}-sal-amt`}
                   required
                   value={salaryAmountInput}
-                  onChange={(e) => setSalaryAmountInput(e.target.value)}
+                  aria-invalid={
+                    fieldErrors[`${idPrefix}-sal-amt`] ? "true" : "false"
+                  }
+                  aria-describedby={
+                    fieldErrors[`${idPrefix}-sal-amt`]
+                      ? `${idPrefix}-sal-amt-err`
+                      : undefined
+                  }
+                  onChange={(e) => {
+                    setSalaryAmountInput(e.target.value);
+                    clearFieldError(`${idPrefix}-sal-amt`);
+                  }}
                   placeholder="0.00"
                   className="min-h-11 text-base"
                 />
+                {fieldErrors[`${idPrefix}-sal-amt`] ? (
+                  <p
+                    id={`${idPrefix}-sal-amt-err`}
+                    className="text-xs text-destructive"
+                  >
+                    {fieldErrors[`${idPrefix}-sal-amt`]}
+                  </p>
+                ) : null}
               </div>
             </div>
 
@@ -501,9 +610,28 @@ export function OnboardingWizard({
                   type="text"
                   inputMode="numeric"
                   value={salaryDay}
-                  onChange={(e) => setSalaryDay(e.target.value)}
+                  aria-invalid={
+                    fieldErrors[`${idPrefix}-sal-day`] ? "true" : "false"
+                  }
+                  aria-describedby={
+                    fieldErrors[`${idPrefix}-sal-day`]
+                      ? `${idPrefix}-sal-day-err`
+                      : undefined
+                  }
+                  onChange={(e) => {
+                    setSalaryDay(e.target.value);
+                    clearFieldError(`${idPrefix}-sal-day`);
+                  }}
                   className="min-h-11 text-base"
                 />
+                {fieldErrors[`${idPrefix}-sal-day`] ? (
+                  <p
+                    id={`${idPrefix}-sal-day-err`}
+                    className="text-xs text-destructive"
+                  >
+                    {fieldErrors[`${idPrefix}-sal-day`]}
+                  </p>
+                ) : null}
               </div>
 
               <div className="space-y-1.5">
@@ -560,14 +688,12 @@ export function OnboardingWizard({
         <Card>
           <CardHeader>
             <div ref={stepHeadingRef} tabIndex={-1}>
-              <CardTitle className="text-lg">
-                {t("step3Title")}
-              </CardTitle>
+              <CardTitle className="text-lg">{t("step3Title")}</CardTitle>
             </div>
             <CardDescription>{t("step3Description")}</CardDescription>
           </CardHeader>
           <CardContent>
-            <form onSubmit={handleFinish} className="space-y-5">
+            <form onSubmit={handleFinish} noValidate className="space-y-5">
               <div className="space-y-1.5">
                 <label
                   htmlFor={`${idPrefix}-min-save`}
@@ -578,9 +704,28 @@ export function OnboardingWizard({
                 <AmountInput
                   id={`${idPrefix}-min-save`}
                   value={minSavingInput}
-                  onChange={(e) => setMinSavingInput(e.target.value)}
+                  aria-invalid={
+                    fieldErrors[`${idPrefix}-min-save`] ? "true" : "false"
+                  }
+                  aria-describedby={
+                    fieldErrors[`${idPrefix}-min-save`]
+                      ? `${idPrefix}-min-save-err`
+                      : undefined
+                  }
+                  onChange={(e) => {
+                    setMinSavingInput(e.target.value);
+                    clearFieldError(`${idPrefix}-min-save`);
+                  }}
                   className="min-h-11 text-base"
                 />
+                {fieldErrors[`${idPrefix}-min-save`] ? (
+                  <p
+                    id={`${idPrefix}-min-save-err`}
+                    className="text-xs text-destructive"
+                  >
+                    {fieldErrors[`${idPrefix}-min-save`]}
+                  </p>
+                ) : null}
               </div>
 
               <div className="flex items-center gap-2.5">
@@ -611,10 +756,29 @@ export function OnboardingWizard({
                       required
                       maxLength={100}
                       value={goalName}
-                      onChange={(e) => setGoalName(e.target.value)}
+                      aria-invalid={
+                        fieldErrors[`${idPrefix}-goal-name`] ? "true" : "false"
+                      }
+                      aria-describedby={
+                        fieldErrors[`${idPrefix}-goal-name`]
+                          ? `${idPrefix}-goal-name-err`
+                          : undefined
+                      }
+                      onChange={(e) => {
+                        setGoalName(e.target.value);
+                        clearFieldError(`${idPrefix}-goal-name`);
+                      }}
                       placeholder={tPlan("goalNamePlaceholder")}
                       className="min-h-11 text-base"
                     />
+                    {fieldErrors[`${idPrefix}-goal-name`] ? (
+                      <p
+                        id={`${idPrefix}-goal-name-err`}
+                        className="text-xs text-destructive"
+                      >
+                        {fieldErrors[`${idPrefix}-goal-name`]}
+                      </p>
+                    ) : null}
                   </div>
                   <div className="grid gap-3 sm:grid-cols-2">
                     <div className="space-y-1.5">
@@ -630,9 +794,28 @@ export function OnboardingWizard({
                         id={`${idPrefix}-goal-amt`}
                         required
                         value={goalTargetInput}
-                        onChange={(e) => setGoalTargetInput(e.target.value)}
+                        aria-invalid={
+                          fieldErrors[`${idPrefix}-goal-amt`] ? "true" : "false"
+                        }
+                        aria-describedby={
+                          fieldErrors[`${idPrefix}-goal-amt`]
+                            ? `${idPrefix}-goal-amt-err`
+                            : undefined
+                        }
+                        onChange={(e) => {
+                          setGoalTargetInput(e.target.value);
+                          clearFieldError(`${idPrefix}-goal-amt`);
+                        }}
                         className="min-h-11 text-base"
                       />
+                      {fieldErrors[`${idPrefix}-goal-amt`] ? (
+                        <p
+                          id={`${idPrefix}-goal-amt-err`}
+                          className="text-xs text-destructive"
+                        >
+                          {fieldErrors[`${idPrefix}-goal-amt`]}
+                        </p>
+                      ) : null}
                     </div>
                     <div className="space-y-1.5">
                       <label
@@ -646,9 +829,30 @@ export function OnboardingWizard({
                         type="date"
                         required
                         value={goalTargetDate}
-                        onChange={(e) => setGoalTargetDate(e.target.value)}
+                        aria-invalid={
+                          fieldErrors[`${idPrefix}-goal-date`]
+                            ? "true"
+                            : "false"
+                        }
+                        aria-describedby={
+                          fieldErrors[`${idPrefix}-goal-date`]
+                            ? `${idPrefix}-goal-date-err`
+                            : undefined
+                        }
+                        onChange={(e) => {
+                          setGoalTargetDate(e.target.value);
+                          clearFieldError(`${idPrefix}-goal-date`);
+                        }}
                         className="min-h-11 text-base"
                       />
+                      {fieldErrors[`${idPrefix}-goal-date`] ? (
+                        <p
+                          id={`${idPrefix}-goal-date-err`}
+                          className="text-xs text-destructive"
+                        >
+                          {fieldErrors[`${idPrefix}-goal-date`]}
+                        </p>
+                      ) : null}
                     </div>
                   </div>
                 </div>

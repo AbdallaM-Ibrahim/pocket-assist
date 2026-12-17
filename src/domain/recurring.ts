@@ -77,6 +77,37 @@ export function advanceDueDate(
   return formatYmd(targetYear, targetMonth, clampedDay);
 }
 
+/**
+ * Computes the first due date on or after `todayIso` for a monthly item anchored
+ * on `usualDay` (1..31), using `advanceDueDate` so dates past MAX_BOUNDED_YEAR
+ * (2100) are rejected with RangeError.
+ */
+export function computeFirstDueDateForDay(
+  todayIso: string,
+  usualDay: number,
+): string {
+  if (!isBoundedIsoDate(todayIso)) {
+    throw new RangeError(`Invalid date: ${todayIso}`);
+  }
+  if (!Number.isInteger(usualDay) || usualDay < 1 || usualDay > 31) {
+    throw new RangeError("usualDay must be an integer between 1 and 31");
+  }
+  const year = Number(todayIso.slice(0, 4));
+  const month = Number(todayIso.slice(5, 7));
+  const todayDay = Number(todayIso.slice(8, 10));
+
+  const thisMonthClamped = Math.min(usualDay, daysInMonth(year, month));
+  const thisMonthDate = formatYmd(year, month, thisMonthClamped);
+  if (thisMonthClamped >= todayDay) {
+    return thisMonthDate;
+  }
+  return advanceDueDate(thisMonthDate, {
+    intervalUnit: "month",
+    intervalCount: 1,
+    anchorDay: usualDay,
+  });
+}
+
 export interface VariablePaymentSample {
   amountMinor: number;
   currency: string;

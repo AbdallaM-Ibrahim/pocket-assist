@@ -5,6 +5,7 @@ import { positiveDecimalStringSchema } from "@/domain/exchange";
 import { currencyCodeSchema, isSupportedCurrency } from "@/domain/money";
 import { db } from "./db";
 import { exchangeRate } from "./db/schema";
+import type { DbOrTx } from "./users";
 
 const FRANKFURTER_RATES_URL = "https://api.frankfurter.dev/v2/rates";
 const FRANKFURTER_CURRENCIES_URL = "https://api.frankfurter.dev/v2/currencies";
@@ -197,6 +198,7 @@ async function fetchRateCoalesced(
 export async function getRatesToHome(
   quoteCurrency: string,
   currencies: readonly string[],
+  options?: { conn?: DbOrTx; cacheOnly?: boolean },
 ): Promise<Map<string, StoredRateInfo>> {
   const result = new Map<string, StoredRateInfo>();
 
@@ -216,11 +218,40 @@ export async function getRatesToHome(
     return result;
   }
 
+  const conn = options?.conn ?? db;
+  const cacheOnly = options?.cacheOnly ?? false;
   const today = getTodayUtcDate();
+
+  if (cacheOnly) {
+    const cachedRows = await conn
+      .select()
+      .from(exchangeRate)
+      .where(
+        and(
+          eq(exchangeRate.quoteCurrency, quoteCurrency),
+          inArray(exchangeRate.baseCurrency, uniqueForeign),
+        ),
+      )
+      .orderBy(desc(exchangeRate.date));
+
+    for (const row of cachedRows) {
+      if (!result.has(row.baseCurrency)) {
+        result.set(row.baseCurrency, {
+          base: row.baseCurrency,
+          quote: row.quoteCurrency,
+          rate: row.rate,
+          date: row.date,
+          stale: row.date !== today,
+        });
+      }
+    }
+    return result;
+  }
+
   const startOfToday = getStartOfTodayUtc();
 
   // Check rates already fetched today (handles weekends where Frankfurter returns Friday's date).
-  const freshRows = await db
+  const freshRows = await conn
     .select()
     .from(exchangeRate)
     .where(
@@ -272,7 +303,7 @@ export async function getRatesToHome(
 
     // Fallback to the latest stored rate for any currency whose fetch failed or is in cooldown.
     if (stillMissing.length > 0) {
-      const fallbackRows = await db
+      const fallbackRows = await conn
         .select()
         .from(exchangeRate)
         .where(
@@ -306,6 +337,7 @@ export async function getRatesToHome(
 export async function getDailyRate(
   baseCurrency: string,
   quoteCurrency: string,
+  options?: { conn?: DbOrTx; cacheOnly?: boolean },
 ): Promise<StoredRateInfo | null> {
   if (baseCurrency === quoteCurrency) {
     return {
@@ -316,7 +348,7 @@ export async function getDailyRate(
       stale: false,
     };
   }
-  const map = await getRatesToHome(quoteCurrency, [baseCurrency]);
+  const map = await getRatesToHome(quoteCurrency, [baseCurrency], options);
   return map.get(baseCurrency) ?? null;
 }
 
