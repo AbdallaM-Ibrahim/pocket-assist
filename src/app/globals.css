@@ -1,0 +1,87 @@
+@import "tailwindcss";
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+:root {
+  --background: oklch(0.985 0.002 247.8);
+  --foreground: oklch(0.145 0.006 285.8);
+  --card: oklch(1 0 0);
+  --card-foreground: oklch(0.145 0.006 285.8);
+  --muted: oklch(0.955 0.003 264.5);
+  --muted-foreground: oklch(0.47 0.01 264.5);
+  --primary: oklch(0.205 0.006 285.8);
+  --primary-foreground: oklch(0.985 0 0);
+  --secondary: oklch(0.945 0.004 264.5);
+  --secondary-foreground: oklch(0.205 0.006 285.8);
+  --border: oklch(0.905 0.005 264.5);
+  --input: oklch(0.905 0.005 264.5);
+  --ring: oklch(0.55 0.01 264.5);
+  --destructive: oklch(0.55 0.2 25);
+  --destructive-foreground: oklch(0.985 0 0);
+  --radius: 0.75rem;
+}
+
+.dark {
+  --background: oklch(0.13 0.005 264.5);
+  --foreground: oklch(0.96 0.003 264.5);
+  --card: oklch(0.17 0.006 264.5);
+  --card-foreground: oklch(0.96 0.003 264.5);
+  --muted: oklch(0.22 0.007 264.5);
+  --muted-foreground: oklch(0.68 0.01 264.5);
+  --primary: oklch(0.95 0.004 264.5);
+  --primary-foreground: oklch(0.145 0.006 285.8);
+  --secondary: oklch(0.23 0.007 264.5);
+  --secondary-foreground: oklch(0.96 0.003 264.5);
+  --border: oklch(0.25 0.008 264.5);
+  --input: oklch(0.25 0.008 264.5);
+  --ring: oklch(0.62 0.01 264.5);
+  --destructive: oklch(0.62 0.19 25);
+  --destructive-foreground: oklch(0.985 0 0);
+}
+
+@theme inline {
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-border: var(--border);
+  --color-input: var(--input);
+  --color-ring: var(--ring);
+  --color-destructive: var(--destructive);
+  --color-destructive-foreground: var(--destructive-foreground);
+  --radius-sm: calc(var(--radius) - 4px);
+  --radius-md: calc(var(--radius) - 2px);
+  --radius-lg: var(--radius);
+  --font-sans: var(--font-geist-sans), ui-sans-serif, system-ui, sans-serif;
+  --font-mono: var(--font-geist-mono), ui-monospace, SFMono-Regular, monospace;
+}
+
+@layer base {
+  * {
+    border-color: var(--border);
+  }
+
+  body {
+    background-color: var(--background);
+    color: var(--foreground);
+    font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+    -webkit-font-smoothing: antialiased;
+  }
+
+  dialog:modal {
+    overscroll-behavior: contain;
+  }
+
+  dialog::backdrop {
+    overflow: hidden;
+    overscroll-behavior: contain;
+    background-color: rgb(0 0 0 / 0.6);
+    backdrop-filter: blur(2px);
+  }
+}

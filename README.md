@@ -1,0 +1,148 @@
+# Pocket Assist
+
+Open-source, self-hostable personal money tracker built around one question: **what is safe to spend right now?**
+
+I built it because every budgeting app I tried asked for too much input and fell apart the first
+week I stopped logging. Pocket Assist reserves money for bills, card payments and savings *before*
+it shows anything as spendable, and it never asks you to backfill missed days.
+
+> Status: pre-1.0. It works end to end, but expect rough edges until `v1.0.0`.
+
+## What it does
+
+- **Safe to spend** — one number on the home screen: spendable cash minus your savings pot, bills
+  due before the next salary, what you owe on cards and subscription set-asides. Also shown per day.
+- **Two-tap entry** — amount, category, done. Everything else is optional.
+- **Catch-up instead of backfilling** — after a few quiet days, type what your accounts show now.
+  The gap is recorded as *Untracked* and you move on.
+- **Payday plan** — when salary lands, last period's leftover is swept into the savings pot, your
+  minimum saving is set aside, and the rest becomes the new safe-to-spend.
+- **Accounts in several currencies** — cash pockets, debit, prepaid wallets, credit cards with a
+  monthly statement, and pay-later balances where each purchase has its own due date. Daily
+  exchange rates, with your own rate per account when the bank's differs.
+- **Bills, subscriptions and expected income** — nothing is recorded automatically; due items show
+  up in *Coming up* and one tap confirms them. Yearly subscriptions show their monthly cost and
+  build a set-aside so renewals don't surprise you.
+- **Salary in another currency** — keep the base amount in, say, USD and record what actually
+  arrived in your local account each month.
+- **One savings goal** with a projected finish date, and a "can I afford it?" check before big
+  purchases.
+- **Hide amounts** with one tap when someone is looking at your screen.
+
+## How do I…
+
+- **…start?** Sign in, then follow the three onboarding steps: accounts and balances, expected
+  salary, minimum monthly saving.
+- **…log a purchase?** Press **+**, type the amount, tap a category, save.
+- **…catch up after a break?** *More → Catch up*, enter current balances. Optionally name the big
+  spends you remember.
+- **…pay a bill?** Tap **Paid** next to it on Home or Plan, adjust the amount if it differs.
+- **…record my salary?** Tap **Received** on the salary item. If it is paid in another currency,
+  edit the received amount to what really landed.
+- **…use another currency?** *More → Currencies*, switch it on, then create an account in it.
+- **…check a big purchase?** *Plan → Can I afford it?*
+
+See [docs/SPEC.md](./docs/SPEC.md) for the full product specification and roadmap, and
+[CHANGELOG.md](./CHANGELOG.md) for what changed in each release.
+
+## Tech Stack
+
+- **Framework:** Next.js (App Router, TypeScript strict, standalone output)
+- **Database:** PostgreSQL + Drizzle ORM
+- **Auth:** Better Auth (Email OTP + optional Google OAuth)
+- **UI:** Tailwind CSS, shadcn/ui, `next-themes` (dark-first with light option)
+- **i18n:** `next-intl` (English, RTL-ready with logical CSS properties)
+- **Validation & Testing:** Zod, Vitest
+- **Package manager:** pnpm
+
+## Development Setup
+
+### Prerequisites
+
+- Node.js 22+ (tested on Node 26)
+- pnpm 12+
+- Docker (for local PostgreSQL)
+
+### 1. Configure environment variables
+
+Copy `.env.example` to `.env` and set `BETTER_AUTH_SECRET` (e.g., `openssl rand -base64 32`) and a URL-safe `POSTGRES_PASSWORD` (e.g., `openssl rand -hex 24`, since Docker Compose interpolates it directly into `DATABASE_URL`):
+
+```bash
+cp .env.example .env
+```
+
+### 2. Start PostgreSQL
+
+```bash
+docker compose up -d postgres
+```
+
+### 3. Install dependencies and run migrations
+
+```bash
+pnpm install
+pnpm db:migrate
+```
+
+### 4. Start the development server
+
+```bash
+pnpm dev
+```
+
+Open [http://localhost:3000](http://localhost:3000). When `SMTP_HOST` is not set, 6-digit email sign-in codes are logged to the server console.
+
+### Useful commands
+
+```bash
+pnpm typecheck     # TypeScript strict check
+pnpm lint          # ESLint
+pnpm test          # Vitest unit tests
+pnpm build         # Production Next.js build (standalone)
+pnpm db:generate   # Generate Drizzle SQL migrations after schema changes
+pnpm db:migrate    # Apply pending SQL migrations
+```
+
+### Running the standalone production build locally
+
+Because `next.config.ts` uses `output: "standalone"`, run the generated standalone server rather than `next start`:
+
+```bash
+pnpm build
+cp -r public .next/standalone/ && cp -r .next/static .next/standalone/.next/
+node .next/standalone/server.js
+```
+
+## Running with Docker
+
+Build and start both PostgreSQL and the app container (database migrations run automatically on container start):
+
+```bash
+cp .env.example .env
+# Edit .env: set POSTGRES_PASSWORD (URL-safe, e.g. `openssl rand -hex 24`),
+# BETTER_AUTH_SECRET (at least 32 chars), and BETTER_AUTH_URL.
+docker compose up -d --build
+```
+
+Both Postgres and the app bind to `127.0.0.1` by default (overridable via `POSTGRES_BIND_HOST` and `APP_BIND_HOST`). In production, place the app behind an HTTPS reverse proxy (such as `tailscale serve`) — only the proxy should reach the app port — and set `BETTER_AUTH_URL` to your public HTTPS origin. Configure `Strict-Transport-Security` (HSTS) on the HTTPS reverse proxy.
+
+## Environment Variables
+
+| Variable | Required | Default | Description |
+| --- | --- | --- | --- |
+| `POSTGRES_PASSWORD` | Yes (Docker) | — | URL-safe PostgreSQL password (e.g. `openssl rand -hex 24`) |
+| `DATABASE_URL` | Yes | — | PostgreSQL connection string |
+| `BETTER_AUTH_SECRET` | Yes | — | Random secret (≥ 32 chars) used by Better Auth to sign sessions |
+| `BETTER_AUTH_URL` | Yes | `http://localhost:3000` | Public base URL of the app |
+| `GOOGLE_CLIENT_ID` | No | — | Google OAuth client ID (omit to hide Google sign-in) |
+| `GOOGLE_CLIENT_SECRET` | No | — | Google OAuth client secret |
+| `SMTP_HOST` | Yes (prod) | — | SMTP server hostname (omit in dev to log OTP codes to console) |
+| `SMTP_PORT` | No | `587` | SMTP server port |
+| `SMTP_SECURE` | No | `false` | Use TLS (`true` for port 465; `requireTLS` is enforced in prod when `false`) |
+| `SMTP_USER` | No | — | SMTP username |
+| `SMTP_PASS` | No | — | SMTP password |
+| `SMTP_FROM` | No | `Pocket Assist <noreply@example.com>` | Sender address for sign-in emails |
+
+## License
+
+GNU Affero General Public License v3.0 — see [LICENSE](./LICENSE).

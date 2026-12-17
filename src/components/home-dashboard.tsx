@@ -1,0 +1,298 @@
+"use client";
+
+import Link from "next/link";
+import { useLocale, useTranslations } from "next-intl";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { Amount } from "@/components/amount";
+import { useHideAmounts } from "@/components/hide-amounts-provider";
+import { HomeUpcoming } from "@/components/home-upcoming";
+import { Button } from "@/components/ui/button";
+import { Card, CardContent } from "@/components/ui/card";
+import { ModalDialog } from "@/components/ui/modal-dialog";
+import { formatMoney } from "@/domain/money";
+import type {
+  ApiAccountOption,
+  ApiPlanSummary,
+  ApiRate,
+  ApiUpcomingItem,
+} from "@/lib/api-types";
+import { DATA_CHANGED_EVENT } from "@/lib/events";
+import { cn } from "@/lib/utils";
+
+interface HomeDashboardProps {
+  initialPlan: ApiPlanSummary;
+  initialUpcoming: ApiUpcomingItem[];
+  accounts: ApiAccountOption[];
+  rates: ApiRate[];
+}
+
+export function HomeDashboard({
+  initialPlan,
+  initialUpcoming,
+  accounts,
+  rates,
+}: HomeDashboardProps) {
+  const locale = useLocale();
+  const { hideAmounts } = useHideAmounts();
+  const t = useTranslations("home");
+  const tAmount = useTranslations("amount");
+
+  const [plan, setPlan] = useState<ApiPlanSummary>(initialPlan);
+  const [breakdownOpen, setBreakdownOpen] = useState(false);
+  const abortRef = useRef<AbortController | null>(null);
+
+  const reloadPlan = useCallback(async () => {
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+    try {
+      const res = await fetch("/api/v1/plan", { signal: controller.signal });
+      if (!res.ok || controller.signal.aborted) return;
+      const data = (await res.json()) as ApiPlanSummary;
+      if (controller.signal.aborted) return;
+      setPlan(data);
+    } catch (err) {
+      if (err instanceof DOMException && err.name === "AbortError") return;
+    }
+  }, []);
+
+  useEffect(() => {
+    const handler = () => {
+      void reloadPlan();
+    };
+    window.addEventListener(DATA_CHANGED_EVENT, handler);
+    return () => {
+      window.removeEventListener(DATA_CHANGED_EVENT, handler);
+      abortRef.current?.abort();
+    };
+  }, [reloadPlan]);
+
+  const currency = plan.homeCurrency;
+  const isOverspent = plan.safeToSpendMinor < 0;
+  const perDayFormatted = hideAmounts
+    ? tAmount("hiddenLabel")
+    : formatMoney(plan.perDayMinor, currency, locale);
+
+  const chips = [
+    { key: "bills", label: t("chipBills"), amount: plan.breakdown.billsReservedMinor },
+    { key: "card", label: t("chipCard"), amount: plan.breakdown.creditOwedMinor },
+    { key: "setAsides", label: t("chipSetAsides"), amount: plan.breakdown.setAsidesMinor },
+    { key: "saving", label: t("chipSaving"), amount: plan.breakdown.potBalanceMinor },
+  ];
+
+  return (
+    <div className="space-y-8">
+      {/* Hero Safe-to-Spend */}
+      <section className="space-y-4">
+        <div className="space-y-1.5">
+          <p className="text-sm font-medium text-muted-foreground">
+            {t("safeToSpendLabel")}
+          </p>
+          <div
+            className={cn(
+              "text-5xl font-semibold tracking-tight sm:text-6xl",
+              isOverspent && "text-destructive",
+            )}
+          >
+            <Amount minorUnits={plan.safeToSpendMinor} currency={currency} />
+          </div>
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 pt-1 text-sm text-muted-foreground">
+            <span>{t("perDayCaption", { amount: perDayFormatted })}</span>
+            <span aria-hidden="true">·</span>
+            <span>
+              {plan.nextSalary
+                ? t("daysToSalary", { days: plan.daysUntilSalary })
+                : t("noSalarySet")}
+            </span>
+          </div>
+        </div>
+
+        {/* Overspend goal-days notice */}
+        {isOverspent ? (
+          <div
+            role="status"
+            className="rounded-xl border border-destructive/30 bg-destructive/10 px-4 py-3 text-sm text-destructive"
+          >
+            {plan.overspendGoalDays !== null
+              ? t("overspentNotice", { days: plan.overspendGoalDays })
+              : t("overspentNoGoalDays")}
+          </div>
+        ) : null}
+
+        {/* Late salary banner with bridge days */}
+        {plan.lateSalary.isLate ? (
+          <div
+            role="status"
+            className="rounded-xl border border-border bg-muted/50 px-4 py-3 text-sm"
+          >
+            <p className="font-medium text-foreground">
+              {t("lateSalaryTitle", { days: plan.lateSalary.daysLate })}
+            </p>
+            <p className="mt-0.5 text-muted-foreground">
+              {plan.lateSalary.bridgeDays !== null
+                ? t("lateSalaryBridge", { days: plan.lateSalary.bridgeDays })
+                : t("lateSalaryNoBridge")}
+            </p>
+          </div>
+        ) : null}
+
+        {/* Catch-up nudge after 3+ quiet days */}
+        {plan.needsCatchUp && plan.daysSinceLastActivity !== null ? (
+          <Card className="border-border bg-muted/30">
+            <CardContent className="flex flex-wrap items-center justify-between gap-4 py-4">
+              <div className="min-w-0 flex-1 space-y-0.5">
+                <p className="text-sm font-medium text-foreground">
+                  {t("catchUpTitle")}
+                </p>
+                <p className="text-xs text-muted-foreground">
+                  {t("catchUpDescription", {
+                    days: plan.daysSinceLastActivity,
+                  })}
+                </p>
+              </div>
+              <Button asChild size="sm" variant="outline">
+                <Link href="/catch-up">{t("catchUpAction")}</Link>
+              </Button>
+            </CardContent>
+          </Card>
+        ) : null}
+
+        {/* Reserved chips — tap any chip to open breakdown */}
+        <div className="flex flex-wrap gap-2">
+          {chips.map((chip) => (
+            <button
+              key={chip.key}
+              type="button"
+              onClick={() => setBreakdownOpen(true)}
+              className="inline-flex min-h-10 items-center gap-2 rounded-full border border-border bg-card px-3.5 py-1.5 text-xs font-medium text-foreground transition-colors hover:bg-muted/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            >
+              <span className="text-muted-foreground">{chip.label}</span>
+              <Amount minorUnits={chip.amount} currency={currency} />
+            </button>
+          ))}
+        </div>
+
+        {plan.missingRateCurrencies.length > 0 ? (
+          <p className="text-xs text-muted-foreground">
+            {t("missingRatesNotice", {
+              currencies: plan.missingRateCurrencies.join(", "),
+            })}
+          </p>
+        ) : null}
+      </section>
+
+      {/* Thin Goal Strip */}
+      {plan.goal ? (
+        <Link
+          href="/plan"
+          className="block rounded-xl border border-border bg-card px-5 py-3.5 transition-colors hover:bg-muted/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        >
+          <div className="flex items-center justify-between gap-3 text-sm">
+            <span className="truncate font-medium text-foreground">
+              {plan.goal.name}
+            </span>
+            <span className="shrink-0 text-xs text-muted-foreground">
+              {plan.goal.projectedFinishDate
+                ? plan.goal.status === "on_track"
+                  ? t("goalStripOnTrack", {
+                      date: plan.goal.projectedFinishDate,
+                    })
+                  : t("goalStripBehind", {
+                      date: plan.goal.projectedFinishDate,
+                    })
+                : t("goalStripNoProjection", { date: plan.goal.targetDate })}
+            </span>
+          </div>
+          <div className="mt-2 flex items-center gap-3">
+            <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-muted">
+              <div
+                className="h-full rounded-full bg-primary transition-all"
+                style={{ width: `${plan.goal.progressPercent}%` }}
+              />
+            </div>
+            <span className="shrink-0 text-xs font-medium tabular-nums text-muted-foreground">
+              {plan.goal.progressPercent}%
+            </span>
+          </div>
+        </Link>
+      ) : null}
+
+      {/* Next 3 Upcoming Items */}
+      <HomeUpcoming
+        initialItems={initialUpcoming}
+        accounts={accounts}
+        rates={rates}
+        homeCurrency={currency}
+        todayIso={plan.todayIso}
+      />
+
+      {/* Safe-to-Spend Breakdown Modal */}
+      <ModalDialog
+        open={breakdownOpen}
+        onClose={() => setBreakdownOpen(false)}
+        title={t("breakdownTitle")}
+        variant="sheet"
+      >
+        <dl className="divide-y divide-border text-sm">
+          <div className="flex items-center justify-between py-3">
+            <dt className="text-muted-foreground">{t("breakdownSpendable")}</dt>
+            <dd className="font-medium">
+              <Amount
+                minorUnits={plan.breakdown.spendableCashMinor}
+                currency={currency}
+              />
+            </dd>
+          </div>
+          <div className="flex items-center justify-between py-3">
+            <dt className="text-muted-foreground">{t("breakdownPot")}</dt>
+            <dd className="font-medium">
+              −{" "}
+              <Amount
+                minorUnits={plan.breakdown.potBalanceMinor}
+                currency={currency}
+              />
+            </dd>
+          </div>
+          <div className="flex items-center justify-between py-3">
+            <dt className="text-muted-foreground">{t("breakdownBills")}</dt>
+            <dd className="font-medium">
+              −{" "}
+              <Amount
+                minorUnits={plan.breakdown.billsReservedMinor}
+                currency={currency}
+              />
+            </dd>
+          </div>
+          <div className="flex items-center justify-between py-3">
+            <dt className="text-muted-foreground">{t("breakdownCard")}</dt>
+            <dd className="font-medium">
+              −{" "}
+              <Amount
+                minorUnits={plan.breakdown.creditOwedMinor}
+                currency={currency}
+              />
+            </dd>
+          </div>
+          <div className="flex items-center justify-between py-3">
+            <dt className="text-muted-foreground">
+              {t("breakdownSetAsides")}
+            </dt>
+            <dd className="font-medium">
+              −{" "}
+              <Amount
+                minorUnits={plan.breakdown.setAsidesMinor}
+                currency={currency}
+              />
+            </dd>
+          </div>
+          <div className="flex items-center justify-between py-3.5 text-base font-semibold">
+            <dt>{t("breakdownResult")}</dt>
+            <dd className={cn(isOverspent && "text-destructive")}>
+              <Amount minorUnits={plan.safeToSpendMinor} currency={currency} />
+            </dd>
+          </div>
+        </dl>
+      </ModalDialog>
+    </div>
+  );
+}

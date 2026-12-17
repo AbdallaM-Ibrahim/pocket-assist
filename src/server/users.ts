@@ -1,0 +1,264 @@
+import { and, eq, isNotNull, isNull } from "drizzle-orm";
+import { cache } from "react";
+import {
+  canonicalizeTimeZone,
+  DEFAULT_TIMEZONE,
+} from "@/domain/dates";
+import {
+  DEFAULT_ACTIVE_CURRENCIES,
+  isSupportedCurrency,
+} from "@/domain/money";
+import { db } from "./db";
+import {
+  financialAccount,
+  recurringItem,
+  transaction,
+  userSettings,
+  type UserSettingsRow,
+} from "./db/schema";
+
+export type DbOrTx = Pick<typeof db, "select" | "insert" | "update" | "delete" | "execute">;
+
+export interface UserSettingsPatch {
+  homeCurrency?: string;
+  activeCurrencies?: string[];
+  locale?: string;
+  timezone?: string;
+  hideAmounts?: boolean;
+  minimumMonthlySavingMinor?: number;
+}
+
+export function resolveEffectiveTimeZone(timezone: string | null): string {
+  if (!timezone) return DEFAULT_TIMEZONE;
+  return canonicalizeTimeZone(timezone) ?? DEFAULT_TIMEZONE;
+}
+
+export function normalizeActiveCurrencies(
+  currencies: readonly string[],
+  homeCurrency: string,
+): string[] {
+  const set = new Set<string>();
+  if (isSupportedCurrency(homeCurrency)) {
+    set.add(homeCurrency);
+  }
+  for (const code of currencies) {
+    const upper = code.trim().toUpperCase();
+    if (isSupportedCurrency(upper)) {
+      set.add(upper);
+    }
+  }
+  if (set.size === 0) {
+    for (const code of DEFAULT_ACTIVE_CURRENCIES) {
+      set.add(code);
+    }
+  }
+  return Array.from(set);
+}
+
+export async function getOrCreateUserSettings(
+  userId: string,
+): Promise<UserSettingsRow> {
+  await db
+    .insert(userSettings)
+    .values({ userId })
+    .onConflictDoNothing({ target: userSettings.userId });
+
+  const [row] = await db
+    .select()
+    .from(userSettings)
+    .where(eq(userSettings.userId, userId))
+    .limit(1);
+
+  if (!row) {
+    throw new Error(`Failed to load user settings for user ${userId}`);
+  }
+
+  return row;
+}
+
+/**
+ * Ensures the user_settings row exists and locks it FOR UPDATE inside an
+ * active transaction so currency invariants cannot race concurrent writes.
+ */
+export async function lockUserSettingsTx(
+  tx: DbOrTx,
+  userId: string,
+): Promise<UserSettingsRow> {
+  await tx
+    .insert(userSettings)
+    .values({ userId })
+    .onConflictDoNothing({ target: userSettings.userId });
+
+  const [row] = await tx
+    .select()
+    .from(userSettings)
+    .where(eq(userSettings.userId, userId))
+    .for("update");
+
+  if (!row) {
+    throw new Error(`Failed to lock user settings for user ${userId}`);
+  }
+
+  return row;
+}
+
+/**
+ * Per-request cached user settings reader for Server Components.
+ */
+export const getCachedUserSettings = cache(
+  async (userId: string): Promise<UserSettingsRow> =>
+    getOrCreateUserSettings(userId),
+);
+
+/**
+ * Returns the set of currency codes currently referenced by any financial account
+ * (active or archived), any recurring item, or any non-deleted transaction's
+ * originalCurrency belonging to the user.
+ */
+export async function getLockedCurrenciesForUser(
+  userId: string,
+  conn: DbOrTx = db,
+): Promise<Set<string>> {
+  const [accountRows, recurringRows, txOriginalRows] = await Promise.all([
+    conn
+      .select({ currency: financialAccount.currency })
+      .from(financialAccount)
+      .where(eq(financialAccount.userId, userId)),
+    conn
+      .select({ currency: recurringItem.currency })
+      .from(recurringItem)
+      .where(eq(recurringItem.userId, userId)),
+    conn
+      .select({ currency: transaction.originalCurrency })
+      .from(transaction)
+      .where(
+        and(
+          eq(transaction.userId, userId),
+          isNull(transaction.deletedAt),
+          isNotNull(transaction.originalCurrency),
+        ),
+      ),
+  ]);
+
+  const locked = new Set<string>();
+  for (const row of accountRows) locked.add(row.currency);
+  for (const row of recurringRows) locked.add(row.currency);
+  for (const row of txOriginalRows) {
+    if (row.currency) locked.add(row.currency);
+  }
+  return locked;
+}
+
+export async function updateUserSettings(
+  userId: string,
+  patch: UserSettingsPatch,
+): Promise<
+  | {
+      ok: true;
+      settings: UserSettingsRow;
+      clearedCustomRateAccounts: string[];
+    }
+  | { ok: false; status: number; code: string; error: string }
+> {
+  return db.transaction(async (tx) => {
+    const existing = await lockUserSettingsTx(tx, userId);
+    const nextHomeCurrency = patch.homeCurrency ?? existing.homeCurrency;
+    const homeCurrencyChanged =
+      patch.homeCurrency !== undefined &&
+      patch.homeCurrency !== existing.homeCurrency;
+
+    const updates: Partial<typeof userSettings.$inferInsert> = {};
+    if (patch.homeCurrency !== undefined) {
+      updates.homeCurrency = patch.homeCurrency;
+    }
+    if (patch.locale !== undefined) {
+      updates.locale = patch.locale;
+    }
+    if (patch.timezone !== undefined) {
+      updates.timezone = patch.timezone;
+    }
+    if (patch.hideAmounts !== undefined) {
+      updates.hideAmounts = patch.hideAmounts;
+    }
+    if (patch.minimumMonthlySavingMinor !== undefined) {
+      updates.minimumMonthlySavingMinor = patch.minimumMonthlySavingMinor;
+    }
+
+    if (patch.activeCurrencies !== undefined) {
+      const requestedSet = new Set(
+        patch.activeCurrencies.map((c) => c.trim().toUpperCase()),
+      );
+      if (!requestedSet.has(nextHomeCurrency)) {
+        return {
+          ok: false as const,
+          status: 409,
+          code: "HOME_CURRENCY_REQUIRED",
+          error: "Home currency must remain active",
+        };
+      }
+
+      const locked = await getLockedCurrenciesForUser(userId, tx);
+      const missingLocked = Array.from(locked).filter(
+        (code) => !requestedSet.has(code),
+      );
+      if (missingLocked.length > 0) {
+        return {
+          ok: false as const,
+          status: 409,
+          code: "CURRENCY_IN_USE",
+          error: `Cannot deactivate currencies in use: ${missingLocked.join(", ")}`,
+        };
+      }
+
+      updates.activeCurrencies = normalizeActiveCurrencies(
+        Array.from(requestedSet),
+        nextHomeCurrency,
+      );
+    } else if (
+      patch.homeCurrency !== undefined &&
+      !existing.activeCurrencies.includes(patch.homeCurrency)
+    ) {
+      return {
+        ok: false as const,
+        status: 409,
+        code: "HOME_CURRENCY_NOT_ACTIVE",
+        error: "Home currency must be an active currency",
+      };
+    }
+
+    let clearedCustomRateAccounts: string[] = [];
+    if (homeCurrencyChanged) {
+      const cleared = await tx
+        .update(financialAccount)
+        .set({ customRateToHome: null })
+        .where(
+          and(
+            eq(financialAccount.userId, userId),
+            isNotNull(financialAccount.customRateToHome),
+          ),
+        )
+        .returning({ name: financialAccount.name });
+      clearedCustomRateAccounts = cleared.map((r) => r.name);
+    }
+
+    if (Object.keys(updates).length === 0) {
+      return {
+        ok: true as const,
+        settings: existing,
+        clearedCustomRateAccounts,
+      };
+    }
+
+    const [updated] = await tx
+      .update(userSettings)
+      .set(updates)
+      .where(eq(userSettings.userId, userId))
+      .returning();
+
+    return {
+      ok: true as const,
+      settings: updated,
+      clearedCustomRateAccounts,
+    };
+  });
+}

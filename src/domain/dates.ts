@@ -1,0 +1,220 @@
+import { z } from "zod";
+
+export const DEFAULT_TIMEZONE = "Africa/Cairo";
+export const MIN_BOUNDED_YEAR = 2000;
+export const MAX_BOUNDED_YEAR = 2100;
+
+/**
+ * Resolves any timezone accepted by the runtime's Intl.DateTimeFormat to its
+ * canonical IANA name, or returns null if invalid.
+ */
+export function canonicalizeTimeZone(tz: string): string | null {
+  const trimmed = tz.trim();
+  if (trimmed.length === 0 || trimmed.length > 100 || trimmed.includes("\0")) {
+    return null;
+  }
+  try {
+    const resolved = new Intl.DateTimeFormat("en-US", {
+      timeZone: trimmed,
+    }).resolvedOptions().timeZone;
+    return resolved || null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Checks whether a string is a valid IANA time zone supported by the runtime's Intl API.
+ */
+export function isValidTimeZone(tz: string): boolean {
+  return canonicalizeTimeZone(tz) !== null;
+}
+
+export const timeZoneSchema = z
+  .string()
+  .trim()
+  .transform((val, ctx) => {
+    const canonical = canonicalizeTimeZone(val);
+    if (!canonical) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: "Invalid IANA timezone",
+      });
+      return z.NEVER;
+    }
+    return canonical;
+  });
+
+/**
+ * Returns the number of calendar days in the given 1-based month (1..12).
+ */
+export function daysInMonth(year: number, month1Based: number): number {
+  return new Date(Date.UTC(year, month1Based, 0)).getUTCDate();
+}
+
+export function formatYmd(
+  year: number,
+  month1Based: number,
+  day: number,
+): string {
+  const y = String(year).padStart(4, "0");
+  const m = String(month1Based).padStart(2, "0");
+  const d = String(day).padStart(2, "0");
+  return `${y}-${m}-${d}`;
+}
+
+/**
+ * Validates that a string is a real Gregorian calendar date in YYYY-MM-DD format.
+ * Rejects impossible dates such as 2026-02-30 or 2025-02-29.
+ */
+export function isValidIsoDate(value: string): boolean {
+  if (value.length !== 10 || value[4] !== "-" || value[7] !== "-") {
+    return false;
+  }
+  for (let i = 0; i < 10; i++) {
+    if (i === 4 || i === 7) continue;
+    const code = value.charCodeAt(i);
+    if (code < 48 || code > 57) {
+      return false;
+    }
+  }
+  const year = Number(value.slice(0, 4));
+  const month = Number(value.slice(5, 7));
+  const day = Number(value.slice(8, 10));
+  if (year < 1900 || year > 9999 || month < 1 || month > 12 || day < 1) {
+    return false;
+  }
+  return day <= daysInMonth(year, month);
+}
+
+export const isoDateSchema = z
+  .string()
+  .refine(isValidIsoDate, "Invalid calendar date (expected YYYY-MM-DD)");
+
+/**
+ * Validates that a string is a real Gregorian calendar date within 2000-2100.
+ */
+export function isBoundedIsoDate(value: string): boolean {
+  if (!isValidIsoDate(value)) {
+    return false;
+  }
+  const year = Number(value.slice(0, 4));
+  return year >= MIN_BOUNDED_YEAR && year <= MAX_BOUNDED_YEAR;
+}
+
+export const boundedIsoDateSchema = z
+  .string()
+  .refine(
+    isBoundedIsoDate,
+    `Date must be a valid calendar date between ${MIN_BOUNDED_YEAR} and ${MAX_BOUNDED_YEAR}`,
+  );
+
+/**
+ * Adds `days` calendar days to a valid YYYY-MM-DD date string.
+ */
+export function addCalendarDays(isoDate: string, days: number): string {
+  if (!isValidIsoDate(isoDate)) {
+    throw new RangeError(`Invalid ISO date: ${isoDate}`);
+  }
+  const year = Number(isoDate.slice(0, 4));
+  const month = Number(isoDate.slice(5, 7));
+  const day = Number(isoDate.slice(8, 10));
+  const date = new Date(Date.UTC(year, month - 1, day + days));
+  return formatYmd(
+    date.getUTCFullYear(),
+    date.getUTCMonth() + 1,
+    date.getUTCDate(),
+  );
+}
+
+/**
+ * Returns the signed number of calendar days from `fromIsoDate` to `toIsoDate`
+ * (`to - from`).
+ */
+export function diffCalendarDays(
+  fromIsoDate: string,
+  toIsoDate: string,
+): number {
+  if (!isValidIsoDate(fromIsoDate) || !isValidIsoDate(toIsoDate)) {
+    throw new RangeError("Invalid ISO date");
+  }
+  const fromMs = Date.UTC(
+    Number(fromIsoDate.slice(0, 4)),
+    Number(fromIsoDate.slice(5, 7)) - 1,
+    Number(fromIsoDate.slice(8, 10)),
+  );
+  const toMs = Date.UTC(
+    Number(toIsoDate.slice(0, 4)),
+    Number(toIsoDate.slice(5, 7)) - 1,
+    Number(toIsoDate.slice(8, 10)),
+  );
+  return Math.round((toMs - fromMs) / 86_400_000);
+}
+
+/**
+ * Computes the number of whole calendar months elapsed from `fromIsoDate` to
+ * `toIsoDate`, clamped at 0 when `toIsoDate < fromIsoDate`.
+ */
+export function wholeMonthsBetween(
+  fromIsoDate: string,
+  toIsoDate: string,
+): number {
+  if (!isValidIsoDate(fromIsoDate) || !isValidIsoDate(toIsoDate)) {
+    throw new RangeError("Invalid ISO date");
+  }
+  if (toIsoDate <= fromIsoDate) {
+    return 0;
+  }
+  const fromY = Number(fromIsoDate.slice(0, 4));
+  const fromM = Number(fromIsoDate.slice(5, 7));
+  const fromD = Number(fromIsoDate.slice(8, 10));
+
+  const toY = Number(toIsoDate.slice(0, 4));
+  const toM = Number(toIsoDate.slice(5, 7));
+  const toD = Number(toIsoDate.slice(8, 10));
+
+  let months = (toY - fromY) * 12 + (toM - fromM);
+  const clampedAnchorInToMonth = Math.min(fromD, daysInMonth(toY, toM));
+  if (toD < clampedAnchorInToMonth) {
+    months -= 1;
+  }
+  return Math.max(0, months);
+}
+
+/**
+ * Formats an instant into a local YYYY-MM-DD calendar date in the given IANA timezone.
+ */
+export function toLocalIsoDateInTimeZone(
+  instant: Date,
+  timeZone?: string | null,
+): string {
+  const tz =
+    timeZone && isValidTimeZone(timeZone) ? timeZone : DEFAULT_TIMEZONE;
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone: tz,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).formatToParts(instant);
+
+  let year = "";
+  let month = "";
+  let day = "";
+  for (const part of parts) {
+    if (part.type === "year") year = part.value;
+    else if (part.type === "month") month = part.value;
+    else if (part.type === "day") day = part.value;
+  }
+  return `${year.padStart(4, "0")}-${month.padStart(2, "0")}-${day.padStart(2, "0")}`;
+}
+
+/**
+ * Returns today's YYYY-MM-DD local calendar date in the user's IANA timezone
+ * (defaults to Africa/Cairo).
+ */
+export function getTodayInTimeZone(
+  timeZone?: string | null,
+  now: Date = new Date(),
+): string {
+  return toLocalIsoDateInTimeZone(now, timeZone);
+}
