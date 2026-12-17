@@ -4,6 +4,7 @@ import { ArrowLeft, Check, Pencil, Plus, Trash2, X } from "lucide-react";
 import Link from "next/link";
 import { useTranslations } from "next-intl";
 import { useId, useState, type FormEvent } from "react";
+import { NameLengthCounter } from "@/components/name-length-counter";
 import { Button } from "@/components/ui/button";
 import {
   Card,
@@ -50,6 +51,10 @@ export function CategoriesManager({
     setError(null);
     const trimmed = newName.trim();
     if (!trimmed) return;
+    if (trimmed.length > 60) {
+      setError(tCommon("nameTooLong", { max: 60 }));
+      return;
+    }
 
     setAdding(true);
     try {
@@ -79,6 +84,10 @@ export function CategoriesManager({
   async function handleRename(id: string) {
     const trimmed = editingName.trim();
     if (!trimmed) return;
+    if (trimmed.length > 60) {
+      setError(tCommon("nameTooLong", { max: 60 }));
+      return;
+    }
     setError(null);
     setSavingId(id);
     try {
@@ -142,48 +151,51 @@ export function CategoriesManager({
             className="flex items-center justify-between gap-3 py-3 first:pt-0 last:pb-0"
           >
             {isEditing ? (
-              <div className="flex flex-1 items-center gap-2">
-                <Input
-                  type="text"
-                  value={editingName}
-                  onChange={(e) => setEditingName(e.target.value)}
-                  maxLength={60}
-                  aria-label={t("nameLabel")}
-                  className="min-h-10 text-base"
-                />
-                <Button
-                  type="button"
-                  size="icon"
-                  disabled={savingId === cat.id}
-                  onClick={() => handleRename(cat.id)}
-                  aria-label={tCommon("save")}
-                >
-                  <Check className="size-4" aria-hidden="true" />
-                </Button>
-                <Button
-                  type="button"
-                  size="icon"
-                  variant="ghost"
-                  onClick={() => setEditingId(null)}
-                  aria-label={tCommon("cancel")}
-                >
-                  <X className="size-4" aria-hidden="true" />
-                </Button>
+              <div className="flex min-w-0 flex-1 flex-col gap-1">
+                <div className="flex items-center gap-2">
+                  <Input
+                    type="text"
+                    value={editingName}
+                    onChange={(e) => setEditingName(e.target.value)}
+                    aria-label={t("nameLabel")}
+                    aria-invalid={editingName.trim().length > 60 ? "true" : undefined}
+                    className="min-h-10 text-base"
+                  />
+                  <Button
+                    type="button"
+                    size="icon"
+                    disabled={savingId === cat.id}
+                    onClick={() => handleRename(cat.id)}
+                    aria-label={tCommon("save")}
+                  >
+                    <Check className="size-4" aria-hidden="true" />
+                  </Button>
+                  <Button
+                    type="button"
+                    size="icon"
+                    variant="ghost"
+                    onClick={() => setEditingId(null)}
+                    aria-label={tCommon("cancel")}
+                  >
+                    <X className="size-4" aria-hidden="true" />
+                  </Button>
+                </div>
+                <NameLengthCounter value={editingName} max={60} />
               </div>
             ) : (
               <>
-                <div className="flex items-center gap-2">
-                  <span className="text-sm font-medium">
+                <div className="flex min-w-0 flex-1 items-center gap-2">
+                  <span className="min-w-0 break-words [overflow-wrap:anywhere] text-sm font-medium">
                     {cat.isSystem ? t("untrackedLabel") : cat.name}
                   </span>
                   {cat.isSystem ? (
-                    <span className="rounded-md bg-muted px-1.5 py-0.5 text-xs text-muted-foreground">
+                    <span className="shrink-0 rounded-md bg-muted px-1.5 py-0.5 text-xs text-muted-foreground">
                       {t("systemBadge")}
                     </span>
                   ) : null}
                 </div>
                 {!cat.isSystem ? (
-                  <div className="flex items-center gap-1">
+                  <div className="flex shrink-0 items-center gap-1">
                     <Button
                       type="button"
                       size="icon"
@@ -254,11 +266,19 @@ export function CategoriesManager({
                 id={`${formId}-name`}
                 type="text"
                 required
-                maxLength={60}
                 value={newName}
+                aria-invalid={newName.trim().length > 60 ? "true" : undefined}
+                aria-describedby={
+                  newName.trim().length > 60 ? `${formId}-name-err` : undefined
+                }
                 onChange={(e) => setNewName(e.target.value)}
                 placeholder={t("namePlaceholder")}
                 className="min-h-11 text-base"
+              />
+              <NameLengthCounter
+                value={newName}
+                max={60}
+                errorId={`${formId}-name-err`}
               />
             </div>
 

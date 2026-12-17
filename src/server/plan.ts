@@ -25,6 +25,7 @@ import {
   computeCatchUpAdjustments,
   computeLateSalaryState,
   computeOverspendGoalDays,
+  computePaydaySpendableBeforeMinor,
   computePaydaySweepAndFloor,
   computePotAndGoalMetrics,
   computeSafeToSpend,
@@ -256,6 +257,7 @@ async function hydratePeriodLiveSalaryTx(
 function buildSnapshotFromPeriod(p: PeriodRow): PaydayPlanSnapshot {
   return {
     period: p,
+    spendableBeforeMinor: p.spendableBeforeMinor,
     salaryAmountHomeMinor: p.salaryAmountHomeMinor,
     billsReservedMinor: p.billsReservedMinor,
     creditOwedMinor: p.creditOwedMinor,
@@ -1196,10 +1198,20 @@ export const executeSalaryPaydayTx: SalaryPaydayExecutor = async (params) => {
 
   const finalMissingPairs = Array.from(snapshotMissingPairs).sort();
   const safeToSpendAfterIncomplete = postSnapshot.summary.incomplete;
+  const spendableBeforeMinor =
+    preSnapshot.summary.incomplete || safeToSpendAfterIncomplete
+      ? null
+      : computePaydaySpendableBeforeMinor({
+          preSpendableCashMinor:
+            preSnapshot.summary.breakdown.spendableCashMinor,
+          prePotBalanceMinor: preSnapshot.summary.breakdown.potBalanceMinor,
+          sweepMinor,
+        });
 
   const [finalPeriod] = await tx
     .update(period)
     .set({
+      spendableBeforeMinor,
       salaryAmountHomeMinor,
       billsReservedMinor: postSnapshot.summary.breakdown.billsReservedMinor,
       creditOwedMinor: postSnapshot.summary.breakdown.creditOwedMinor,

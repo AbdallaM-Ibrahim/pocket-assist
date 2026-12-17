@@ -64,6 +64,13 @@
       "when": 1797518985707,
       "tag": "0008_secret_penance",
       "breakpoints": true
+    },
+    {
+      "idx": 9,
+      "version": "7",
+      "when": 1797521008615,
+      "tag": "0009_quiet_inhumans",
+      "breakpoints": true
     }
   ]
 }

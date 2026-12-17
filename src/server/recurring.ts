@@ -107,6 +107,7 @@ export interface ConfirmRecurringInput {
 
 export interface PaydayPlanSnapshot {
   period: PeriodRow;
+  spendableBeforeMinor: number | null;
   salaryAmountHomeMinor: number;
   billsReservedMinor: number;
   creditOwedMinor: number;

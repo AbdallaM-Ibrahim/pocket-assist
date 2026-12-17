@@ -702,6 +702,110 @@ describe("computeWeeklyRecap", () => {
     expect(recap.spentDeltaMinor).toBeNull();
     expect(recap.insight).toBeNull();
   });
+
+  it("handles prior-week purchases outside same weekdays (Dec 11-13 vs week of Dec 14-17) and young accounts", () => {
+    // Repro fixture: today is Thu 2026-12-17. Week of Dec 14 (Mon..Thu).
+    // Same weekdays last week are Mon Dec 7 .. Thu Dec 10.
+    // Purchases on Fri Dec 11, Sat Dec 12, Sun Dec 13 (including USD and credit card), salary on Dec 17.
+    const txs: InsightsTransactionInput[] = [
+      makeTx({ id: "t1", occurredOn: "2026-12-11", amountMinor: 3_500, categoryId: "cat-tr", categoryName: "Transport" }),
+      makeTx({ id: "t2", occurredOn: "2026-12-11", amountMinor: 18_000, categoryId: "cat-gr", categoryName: "Groceries" }),
+      makeTx({ id: "t3", occurredOn: "2026-12-12", amountMinor: 21_000, categoryId: "cat-fd", categoryName: "Food & Dining" }),
+      makeTx({ id: "t4", occurredOn: "2026-12-12", amountMinor: 7_500, categoryId: "cat-cf", categoryName: "Coffee & Snacks" }),
+      makeTx({ id: "t5", accountType: "credit", occurredOn: "2026-12-13", amountMinor: 64_000, categoryId: "cat-sh", categoryName: "Shopping" }),
+      makeTx({ id: "t6", currency: "USD", occurredOn: "2026-12-13", amountMinor: 800, amountHomeMinor: 43_352, categoryId: "cat-sh", categoryName: "Shopping" }),
+      makeTx({ id: "t7", occurredOn: "2026-12-15", amountMinor: 28_000, categoryId: "cat-fd", categoryName: "Food & Dining" }),
+      makeTx({ id: "sal", type: "income", occurredOn: "2026-12-17", amountMinor: 2_475_000, categoryId: "cat-sal", categoryName: "Salary" }),
+    ];
+
+    const recap = computeWeeklyRecap({
+      transactions: txs,
+      potEntries: [],
+      todayIso: "2026-12-17",
+      dismissedRecapWeek: null,
+      averageMonthlyPotGrowthMinor: 400_000,
+      untrackedCategoryId: "cat-u",
+      homeCurrency: "EGP",
+      earliestActivityDate: "2026-12-11",
+    });
+
+    expect(recap.weekStart).toBe("2026-12-14");
+    expect(recap.weekEnd).toBe("2026-12-17");
+    expect(recap.previousWeekStart).toBe("2026-12-07");
+    expect(recap.previousWeekEnd).toBe("2026-12-10");
+    expect(recap.spentPreviousWeekMinor).toBe(0);
+    expect(recap.previousWeekComparison).toBe("no_same_days_spend");
+    expect(recap.spentDeltaMinor).toBeNull();
+
+    // When today is Sun 2026-12-20, the same weekdays cover full previous week (Dec 7..Dec 13)
+    // and include credit card + USD purchases (= 1,573.52 EGP).
+    const fullWeekRecap = computeWeeklyRecap({
+      transactions: txs,
+      potEntries: [],
+      todayIso: "2026-12-20",
+      dismissedRecapWeek: null,
+      averageMonthlyPotGrowthMinor: 400_000,
+      untrackedCategoryId: "cat-u",
+      homeCurrency: "EGP",
+      earliestActivityDate: "2026-12-11",
+    });
+    expect(fullWeekRecap.previousWeekComparison).toBe("comparable");
+    expect(fullWeekRecap.spentPreviousWeekMinor).toBe(157_352);
+
+    // When the account is younger than the previous week (started Dec 15), show no comparison.
+    const youngAccountRecap = computeWeeklyRecap({
+      transactions: [
+        makeTx({ id: "t7", occurredOn: "2026-12-15", amountMinor: 28_000, categoryId: "cat-fd", categoryName: "Food & Dining" }),
+      ],
+      potEntries: [],
+      todayIso: "2026-12-17",
+      dismissedRecapWeek: null,
+      averageMonthlyPotGrowthMinor: 0,
+      untrackedCategoryId: "cat-u",
+      homeCurrency: "EGP",
+      earliestActivityDate: "2026-12-15",
+    });
+    expect(youngAccountRecap.previousWeekComparison).toBe("none");
+    expect(youngAccountRecap.spentDeltaMinor).toBeNull();
+  });
+});
+
+describe("computeCategorySpending young-period fallback (E5)", () => {
+  it("falls back to last 30 days when current period is younger than 7 days", () => {
+    const result = computeCategorySpending({
+      transactions: [
+        makeTx({ id: "t-prev", occurredOn: "2026-12-11", amountMinor: 18_000, categoryId: "cat-gr", categoryName: "Groceries" }),
+        makeTx({ id: "t-today", occurredOn: "2026-12-17", amountMinor: 5_000, categoryId: "cat-fd", categoryName: "Food & Dining" }),
+      ],
+      periods: [{ id: "p1", startDate: "2026-12-17" }],
+      todayIso: "2026-12-17",
+      earliestHistoryDate: "2026-12-11",
+      untrackedCategoryId: "cat-u",
+      homeCurrency: "EGP",
+    });
+
+    expect(result.window.isFallback30Days).toBe(true);
+    expect(result.window.from).toBe("2026-11-18");
+    expect(result.window.to).toBe("2026-12-17");
+    expect(result.totalSpentMinor).toBe(23_000);
+
+    // Once period is 7 days old (Dec 11..Dec 17 = 7 days), use the period window.
+    const matureResult = computeCategorySpending({
+      transactions: [
+        makeTx({ id: "t-old", occurredOn: "2026-12-05", amountMinor: 10_000, categoryId: "cat-gr", categoryName: "Groceries" }),
+        makeTx({ id: "t-in", occurredOn: "2026-12-12", amountMinor: 5_000, categoryId: "cat-fd", categoryName: "Food & Dining" }),
+      ],
+      periods: [{ id: "p1", startDate: "2026-12-11" }],
+      todayIso: "2026-12-17",
+      earliestHistoryDate: "2026-12-05",
+      untrackedCategoryId: "cat-u",
+      homeCurrency: "EGP",
+    });
+
+    expect(matureResult.window.isFallback30Days).toBe(false);
+    expect(matureResult.window.from).toBe("2026-12-11");
+    expect(matureResult.totalSpentMinor).toBe(5_000);
+  });
 });
 
 describe("selectPendingMilestone & selectPendingGoalMilestone (N10)", () => {

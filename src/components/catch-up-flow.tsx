@@ -78,6 +78,31 @@ export function CatchUpFlow({
     [categories],
   );
 
+  // Per-account named spend total (in account currency minor units) and raw difference.
+  const namedTotalByAccount = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const s of namedSpends) {
+      const acc = accounts.find((a) => a.id === s.accountId);
+      if (!acc) continue;
+      const minor = parseDecimalToMinorUnits(s.amountInput, acc.currency);
+      if (!minor || minor <= 0) continue;
+      map.set(s.accountId, (map.get(s.accountId) ?? 0) + minor);
+    }
+    return map;
+  }, [accounts, namedSpends]);
+
+  const rawDiffByAccount = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const acc of accounts) {
+      const parsed = parseDecimalToMinorUnits(
+        enteredByAccount[acc.id] ?? "",
+        acc.currency,
+      );
+      map.set(acc.id, parsed !== null ? parsed - acc.balanceMinor : 0);
+    }
+    return map;
+  }, [accounts, enteredByAccount]);
+
   // Per-account spending gap (non-negative BigInt) before named spends.
   const spendingGapByAccount = useMemo(() => {
     const map = new Map<string, bigint>();
@@ -355,7 +380,9 @@ export function CatchUpFlow({
         </CardHeader>
         <CardContent className="space-y-5">
           {accounts.map((acc) => {
-            const gap = liveGapByAccount.get(acc.id) ?? 0;
+            const untrackedGap = liveGapByAccount.get(acc.id) ?? 0;
+            const rawDiff = rawDiffByAccount.get(acc.id) ?? 0;
+            const namedTotal = namedTotalByAccount.get(acc.id) ?? 0;
             const inputId = `${idPrefix}-acc-${acc.id}`;
             const errorId = `${inputId}-err`;
             const confirmId = `${idPrefix}-confirm-${acc.id}`;
@@ -368,13 +395,16 @@ export function CatchUpFlow({
                 className="space-y-2 border-b border-border pb-4 last:border-b-0 last:pb-0"
               >
                 <div className="flex flex-wrap items-baseline justify-between gap-2">
-                  <label htmlFor={inputId} className="text-sm font-medium">
+                  <label
+                    htmlFor={inputId}
+                    className="min-w-0 break-words [overflow-wrap:anywhere] text-sm font-medium"
+                  >
                     {acc.name} ·{" "}
                     {acc.type === "credit"
                       ? t("enteredCreditLabel", { currency: acc.currency })
                       : t("enteredLabel", { currency: acc.currency })}
                   </label>
-                  <span className="text-xs text-muted-foreground">
+                  <span className="shrink-0 text-xs text-muted-foreground">
                     {t("calculatedLabel")}:{" "}
                     <Amount
                       minorUnits={acc.balanceMinor}
@@ -386,6 +416,7 @@ export function CatchUpFlow({
                 <div className="flex flex-wrap items-center gap-3">
                   <AmountInput
                     id={inputId}
+                    currency={acc.currency}
                     value={enteredByAccount[acc.id] ?? ""}
                     aria-invalid={fieldErr ? "true" : "false"}
                     aria-describedby={fieldErr ? errorId : undefined}
@@ -426,17 +457,47 @@ export function CatchUpFlow({
                     />
                     <span>{t("confirmBalanceCheckbox")}</span>
                   </label>
-                  <span className="text-xs text-muted-foreground">
-                    {gap === 0 ? (
-                      t("noGap")
-                    ) : (
-                      <>
-                        {t("gapLabel")}: {gap > 0 ? "+" : ""}
-                        <Amount minorUnits={gap} currency={acc.currency} />
-                      </>
-                    )}
-                  </span>
+                  {rawDiff === 0 ? (
+                    <span className="text-xs text-muted-foreground">
+                      {t("noGap")}
+                    </span>
+                  ) : null}
                 </div>
+
+                {rawDiff !== 0 ? (
+                  <dl className="grid gap-1 rounded-lg border border-border bg-muted/30 px-3 py-2 text-xs sm:grid-cols-3">
+                    <div className="flex items-center justify-between gap-2 sm:flex-col sm:items-start">
+                      <dt className="text-muted-foreground">{t("gapLabel")}</dt>
+                      <dd className="font-medium text-foreground">
+                        {rawDiff > 0 ? "+" : ""}
+                        <Amount minorUnits={rawDiff} currency={acc.currency} />
+                      </dd>
+                    </div>
+                    <div className="flex items-center justify-between gap-2 sm:flex-col sm:items-start">
+                      <dt className="text-muted-foreground">
+                        {t("namedAmountLabel")}
+                      </dt>
+                      <dd className="font-medium text-foreground">
+                        <Amount
+                          minorUnits={namedTotal}
+                          currency={acc.currency}
+                        />
+                      </dd>
+                    </div>
+                    <div className="flex items-center justify-between gap-2 sm:flex-col sm:items-start">
+                      <dt className="text-muted-foreground">
+                        {t("willRecordUntrackedLabel")}
+                      </dt>
+                      <dd className="font-semibold text-foreground">
+                        {untrackedGap > 0 ? "+" : ""}
+                        <Amount
+                          minorUnits={untrackedGap}
+                          currency={acc.currency}
+                        />
+                      </dd>
+                    </div>
+                  </dl>
+                ) : null}
 
                 {fieldErr ? (
                   <p id={errorId} className="text-xs text-destructive">

@@ -191,22 +191,15 @@ function PaydayPlanForm({
 
       {/* N2: Renders the exact server snapshot without client-side arithmetic */}
       <dl className="divide-y divide-border rounded-xl border border-border bg-muted/20 px-4">
-        <div className="flex items-center justify-between gap-4 py-3 text-sm">
-          <dt className="text-muted-foreground">{t("paydaySalary")}</dt>
-          <dd className="font-semibold">
-            <Amount
-              minorUnits={snapshot.salaryAmountHomeMinor}
-              currency={homeCurrency}
-            />
-          </dd>
-        </div>
-
-        {snapshot.sweptMinor !== 0 ? (
+        {snapshot.spendableBeforeMinor !== null &&
+        snapshot.spendableBeforeMinor !== undefined ? (
           <div className="flex items-center justify-between gap-4 py-3 text-sm">
-            <dt className="text-muted-foreground">{t("paydaySwept")}</dt>
-            <dd className="font-medium">
+            <dt className="text-muted-foreground">
+              {t("paydaySpendableBefore")}
+            </dt>
+            <dd className="shrink-0 whitespace-nowrap font-medium">
               <Amount
-                minorUnits={snapshot.sweptMinor}
+                minorUnits={snapshot.spendableBeforeMinor}
                 currency={homeCurrency}
               />
             </dd>
@@ -214,8 +207,20 @@ function PaydayPlanForm({
         ) : null}
 
         <div className="flex items-center justify-between gap-4 py-3 text-sm">
+          <dt className="text-muted-foreground">{t("paydaySalary")}</dt>
+          <dd className="shrink-0 whitespace-nowrap font-semibold">
+            +{" "}
+            <Amount
+              minorUnits={snapshot.salaryAmountHomeMinor}
+              currency={homeCurrency}
+            />
+          </dd>
+        </div>
+
+        <div className="flex items-center justify-between gap-4 py-3 text-sm">
           <dt className="text-muted-foreground">{t("paydayBills")}</dt>
-          <dd className="font-medium">
+          <dd className="shrink-0 whitespace-nowrap font-medium">
+            −{" "}
             <Amount
               minorUnits={snapshot.billsReservedMinor}
               currency={homeCurrency}
@@ -225,7 +230,8 @@ function PaydayPlanForm({
 
         <div className="flex items-center justify-between gap-4 py-3 text-sm">
           <dt className="text-muted-foreground">{t("paydayCard")}</dt>
-          <dd className="font-medium">
+          <dd className="shrink-0 whitespace-nowrap font-medium">
+            −{" "}
             <Amount
               minorUnits={snapshot.creditOwedMinor}
               currency={homeCurrency}
@@ -235,7 +241,8 @@ function PaydayPlanForm({
 
         <div className="flex items-center justify-between gap-4 py-3 text-sm">
           <dt className="text-muted-foreground">{t("paydaySetAsides")}</dt>
-          <dd className="font-medium">
+          <dd className="shrink-0 whitespace-nowrap font-medium">
+            −{" "}
             <Amount
               minorUnits={snapshot.setAsidesMinor}
               currency={homeCurrency}
@@ -245,7 +252,8 @@ function PaydayPlanForm({
 
         <div className="flex items-center justify-between gap-4 py-3 text-sm">
           <dt className="text-muted-foreground">{t("paydaySaving")}</dt>
-          <dd className="font-medium">
+          <dd className="shrink-0 whitespace-nowrap font-medium">
+            −{" "}
             <Amount
               minorUnits={snapshot.savingMinor}
               currency={homeCurrency}
@@ -255,7 +263,7 @@ function PaydayPlanForm({
 
         <div className="flex items-center justify-between gap-4 py-3.5 text-base font-semibold">
           <dt>{t("paydaySafeToSpend")}</dt>
-          <dd>
+          <dd className="shrink-0 whitespace-nowrap">
             {snapshot.safeToSpendAfterIncomplete ? (
               <span className="text-muted-foreground">
                 {t("paydayIncompleteRemainder")}
@@ -269,6 +277,16 @@ function PaydayPlanForm({
           </dd>
         </div>
       </dl>
+
+      {snapshot.sweptMinor !== 0 ? (
+        <p className="text-xs text-muted-foreground">
+          {t.rich("paydaySweptNote", {
+            amount: () => (
+              <Amount minorUnits={snapshot.sweptMinor} currency={homeCurrency} />
+            ),
+          })}
+        </p>
+      ) : null}
 
       <div className="space-y-1.5">
         <label htmlFor={savingInputId} className="block text-sm font-medium">

@@ -170,6 +170,33 @@ export function parseDecimalToMinorUnits(
 }
 
 /**
+ * Checks whether a raw decimal input string would exceed `MAX_AMOUNT_MINOR`
+ * when parsed for `currency` (E11).
+ * Partial typing states (empty, "-", trailing ".") are evaluated by stripping
+ * a trailing decimal point. Non-numeric strings return false (not a limit hit).
+ */
+export function exceedsMaxAmount(input: string, currency: string): boolean {
+  const trimmed = input.trim();
+  if (trimmed === "" || trimmed === "-" || trimmed === "." || trimmed === "-.") {
+    return false;
+  }
+  const normalized = trimmed.endsWith(".") ? trimmed.slice(0, -1) : trimmed;
+  if (!/^-?\d+(?:\.\d+)?$/.test(normalized)) {
+    return false;
+  }
+  const fractionDigits = getCurrencyFractionDigits(currency);
+  const isNegative = normalized.startsWith("-");
+  const unsigned = isNegative ? normalized.slice(1) : normalized;
+  const [intPart = "0", fracPart = ""] = unsigned.split(".");
+  if (fracPart.length > fractionDigits) {
+    return false;
+  }
+  const paddedFrac = fracPart.padEnd(fractionDigits, "0");
+  const combined = BigInt(`${intPart}${paddedFrac}`);
+  return combined > BigInt(MAX_AMOUNT_MINOR);
+}
+
+/**
  * Formats an integer minor-unit amount and ISO currency code for display.
  * Uses exact decimal strings so any safe integer formats without float drift.
  * Throws if minorUnits is not a safe integer.

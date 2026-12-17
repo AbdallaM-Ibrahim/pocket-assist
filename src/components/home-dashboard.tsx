@@ -65,6 +65,10 @@ export function HomeDashboard({
   const [savingCheckIn, setSavingCheckIn] = useState(false);
   const [checkInNotice, setCheckInNotice] = useState<string | null>(null);
   const [breakdownOpen, setBreakdownOpen] = useState(false);
+  const [salaryConfirmTrigger, setSalaryConfirmTrigger] = useState<{
+    id: string;
+    seq: number;
+  } | null>(null);
   const abortRef = useRef<AbortController | null>(null);
 
   const formattedLoadedTime = useMemo(
@@ -189,6 +193,56 @@ export function HomeDashboard({
                 pairs: plan.missingRatePairs.join(", "),
               })}
             </p>
+          ) : plan.nextSalary &&
+            plan.daysUntilSalary !== null &&
+            plan.daysUntilSalary <= 0 ? (
+            <div className="flex flex-wrap items-center gap-x-2.5 gap-y-2 pt-1 text-sm text-muted-foreground">
+              <span>
+                {t("salaryExpectedOn", {
+                  date: plan.nextSalary.nextDueDate,
+                })}
+              </span>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                disabled={!isOnline}
+                aria-describedby={!isOnline ? offlineActionNoteId : undefined}
+                onClick={() =>
+                  setSalaryConfirmTrigger((prev) => ({
+                    id: plan.nextSalary!.id,
+                    seq: (prev?.seq ?? 0) + 1,
+                  }))
+                }
+                className="h-8 px-2.5 text-xs"
+              >
+                {t("salaryReceivedAction")}
+              </Button>
+              {plan.lateSalary.bridgeDays !== null ? (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span>
+                    {t("salaryBridgeCovers", {
+                      days: plan.lateSalary.bridgeDays,
+                    })}
+                  </span>
+                </>
+              ) : null}
+              {streak.currentWeeks > 0 ? (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <Link
+                    href="/insights"
+                    className="inline-flex items-center gap-1 text-muted-foreground transition-colors hover:text-foreground"
+                  >
+                    <Flame className="size-3.5" aria-hidden="true" />
+                    <span>
+                      {t("streakQuiet", { weeks: streak.currentWeeks })}
+                    </span>
+                  </Link>
+                </>
+              ) : null}
+            </div>
           ) : (
             <div className="flex flex-wrap items-center gap-x-3 gap-y-1 pt-1 text-sm text-muted-foreground">
               {plan.nextSalary && plan.perDayMinor !== null ? (
@@ -209,11 +263,7 @@ export function HomeDashboard({
               <span>
                 {!plan.nextSalary || plan.daysUntilSalary === null
                   ? t("noSalarySet")
-                  : plan.daysUntilSalary === 0
-                    ? t("salaryExpectedToday")
-                    : plan.daysUntilSalary > 0
-                      ? t("daysToSalary", { days: plan.daysUntilSalary })
-                      : t("lateSalaryTitle", { days: -plan.daysUntilSalary })}
+                  : t("daysToSalary", { days: plan.daysUntilSalary })}
               </span>
               {streak.currentWeeks > 0 ? (
                 <>
@@ -284,23 +334,6 @@ export function HomeDashboard({
             {plan.overspendGoalDays !== null
               ? t("overspentNotice", { days: plan.overspendGoalDays })
               : t("overspentNoGoalDays")}
-          </div>
-        ) : null}
-
-        {/* Late salary banner with bridge days */}
-        {plan.lateSalary.isLate ? (
-          <div
-            role="status"
-            className="rounded-xl border border-border bg-muted/50 px-4 py-3 text-sm"
-          >
-            <p className="font-medium text-foreground">
-              {t("lateSalaryTitle", { days: plan.lateSalary.daysLate })}
-            </p>
-            <p className="mt-0.5 text-muted-foreground">
-              {plan.lateSalary.bridgeDays !== null
-                ? t("lateSalaryBridge", { days: plan.lateSalary.bridgeDays })
-                : t("lateSalaryNoBridge")}
-            </p>
           </div>
         ) : null}
 
@@ -427,6 +460,7 @@ export function HomeDashboard({
         homeCurrency={currency}
         todayIso={plan.todayIso}
         offlineDisabled={!isOnline}
+        confirmTrigger={salaryConfirmTrigger}
       />
 
       {/* N10: Celebration banner positioned below main content so its arrival never shifts hero or controls */}

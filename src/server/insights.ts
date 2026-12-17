@@ -326,6 +326,18 @@ export async function getInsightsData(userId: string): Promise<InsightsData> {
 
       const streak = computeStreak({ activityDates, todayIso });
 
+      let earliestActivityDate: string | null = earliestHistoryDate;
+      for (const d of activityDates) {
+        if (!earliestActivityDate || d < earliestActivityDate) {
+          earliestActivityDate = d;
+        }
+      }
+      for (const a of accountSnapshots) {
+        if (a.createdOn && (!earliestActivityDate || a.createdOn < earliestActivityDate)) {
+          earliestActivityDate = a.createdOn;
+        }
+      }
+
       const weeklyRecap = computeWeeklyRecap({
         transactions: domainTxs,
         potEntries: domainPotEntries,
@@ -337,6 +349,7 @@ export async function getInsightsData(userId: string): Promise<InsightsData> {
         untrackedCategoryId: untrackedCategory?.id ?? null,
         homeCurrency,
         hasActivityThisWeek: streak.hasActivityThisWeek,
+        earliestActivityDate,
       });
 
       const pendingGoalMilestone = goalProjection
@@ -413,6 +426,7 @@ export async function getHomeRetentionData(
             type: financialAccount.type,
             currency: financialAccount.currency,
             customRateToHome: financialAccount.customRateToHome,
+            createdAt: financialAccount.createdAt,
           })
           .from(financialAccount)
           .where(eq(financialAccount.userId, userId)),
@@ -596,6 +610,24 @@ export async function getHomeRetentionData(
         hasCheckInToday: effectiveCheckInToday,
       });
 
+      let earliestActivityDate: string | null = null;
+      for (const d of activityDates) {
+        if (!earliestActivityDate || d < earliestActivityDate) {
+          earliestActivityDate = d;
+        }
+      }
+      for (const e of domainPotEntries) {
+        if (!earliestActivityDate || e.occurredOn < earliestActivityDate) {
+          earliestActivityDate = e.occurredOn;
+        }
+      }
+      for (const a of accountRows) {
+        const createdOn = toLocalIsoDateInTimeZone(a.createdAt, settings.timezone);
+        if (!earliestActivityDate || createdOn < earliestActivityDate) {
+          earliestActivityDate = createdOn;
+        }
+      }
+
       const weeklyRecap = computeWeeklyRecap({
         transactions: domainRecapTxs,
         potEntries: domainPotEntries,
@@ -607,6 +639,7 @@ export async function getHomeRetentionData(
         untrackedCategoryId: untrackedCategory?.id ?? null,
         homeCurrency,
         hasActivityThisWeek: streak.hasActivityThisWeek,
+        earliestActivityDate,
       });
 
       const pendingGoalMilestone = goalProjection

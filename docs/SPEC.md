@@ -110,7 +110,7 @@ safeToSpend = spendable cash (accounts with includeInSpendable)
             − unpaid bills due before next expected salary (net of wallet balances)
             − credit card owed (statement due + current cycle)
             − subscription set-asides
-perDay      = safeToSpend / days until next expected salary (min 1)
+perDay      = safeToSpend / days until next expected salary (only when daysLeft > 0; omitted when daysLeft ≤ 0)
 ```
 
 It is balance-based, so catch-up corrects it automatically.
@@ -121,8 +121,10 @@ It is balance-based, so catch-up corrects it automatically.
   moves into the savings pot (a negative leftover is taken out of the pot); (2) the floor is added
   to the pot; (3) a new period starts. The user sees the plan (bills, card, set-asides, saving,
   remainder) and may adjust the saving amount for this period.
-- Salary late: the old period continues; show a banner and a **bridge**: how many days current
-  safe-to-spend covers at the usual daily spend.
+- Salary due today or late (`daysLeft ≤ 0`): the old period continues with no per-day figure; show
+  the safe-to-spend total, one line "Salary was expected <date>" with the Received action, and the
+  **bridge** (how many days current safe-to-spend covers at the usual daily spend) when spending
+  history exists.
 - Overspend: safe-to-spend goes negative and shows its cost in goal days
   (`overspend / (average monthly pot growth / 30)`).
 
@@ -152,11 +154,16 @@ It is balance-based, so catch-up corrects it automatically.
   known rate. Per-account custom rate overrides.
 
 ### Insights
-- Spending by category, this period vs previous periods.
-- Savings rate per period (amount and percentage).
-- Net worth over time (accounts minus card debt, in home currency).
+- Spending by category, this period vs previous periods. When the current period is younger than 7
+  days (or before any period exists), show the last 30 days instead and label the range plainly.
+- Savings rate per period (amount and percentage); chart appears once there are at least two periods.
+- Net worth over time (accounts minus card debt, in home currency); chart appears once there are at
+  least two monthly points.
 - Goal projection.
-- Weekly recap (in-app): spent, saved, goal movement, one insight.
+- Weekly recap (in-app): spent this week so far compared against the same weekdays of last week,
+  saved, goal movement, one insight. When last week has no spending on those weekdays but has
+  spending on other days, note "no spending on these days last week" instead of showing 0; when the
+  account is younger than the previous week, omit the comparison.
 - Streak: consecutive weeks with at least one entry or catch-up.
 
 ### Home screen

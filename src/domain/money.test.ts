@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   currencyCodeSchema,
+  exceedsMaxAmount,
   formatMoney,
   getCurrencyFractionDigits,
   isSupportedCurrency,
@@ -45,5 +46,16 @@ describe("money domain utilities", () => {
     expect(parseDecimalToMinorUnits("1500", "JPY")).toBe(1500);
     expect(parseDecimalToMinorUnits("12.345", "USD")).toBeNull();
     expect(parseDecimalToMinorUnits("abc", "USD")).toBeNull();
+  });
+
+  it("detects when a decimal input exceeds MAX_AMOUNT_MINOR", () => {
+    // 10^13 minor units = 100,000,000,000.00 in 2-decimal currencies
+    expect(exceedsMaxAmount("100000000000", "EGP")).toBe(false);
+    expect(exceedsMaxAmount("100000000000.00", "EGP")).toBe(false);
+    expect(exceedsMaxAmount("100000000000.01", "EGP")).toBe(true);
+    expect(exceedsMaxAmount("999999999999", "EGP")).toBe(true);
+    expect(exceedsMaxAmount("99999999999999999999", "EGP")).toBe(true);
+    expect(exceedsMaxAmount("", "EGP")).toBe(false);
+    expect(exceedsMaxAmount("123.", "EGP")).toBe(false);
   });
 });

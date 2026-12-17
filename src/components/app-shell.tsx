@@ -75,10 +75,42 @@ export function AppShell({
   const [quickEntryOpen, setQuickEntryOpen] = useState(false);
   const [liveAnnouncement, setLiveAnnouncement] = useState("");
   const clearTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const quickEntryHistoryPushedRef = useRef(false);
+  const closedByPopstateRef = useRef(false);
 
   const openQuickEntry = useCallback(() => {
     setQuickEntryOpen(true);
   }, []);
+
+  // E7: Browser Back while Quick Entry sheet is open closes the sheet and stays on the same page.
+  useEffect(() => {
+    if (!quickEntryOpen) return;
+    closedByPopstateRef.current = false;
+    if (!quickEntryHistoryPushedRef.current) {
+      window.history.pushState(
+        { ...(window.history.state ?? {}), quickEntrySheet: true },
+        "",
+      );
+      quickEntryHistoryPushedRef.current = true;
+    }
+
+    const handlePopState = () => {
+      quickEntryHistoryPushedRef.current = false;
+      closedByPopstateRef.current = true;
+      setQuickEntryOpen(false);
+    };
+
+    window.addEventListener("popstate", handlePopState);
+    return () => {
+      window.removeEventListener("popstate", handlePopState);
+      if (quickEntryHistoryPushedRef.current && !closedByPopstateRef.current) {
+        quickEntryHistoryPushedRef.current = false;
+        if (window.history.state?.quickEntrySheet) {
+          window.history.back();
+        }
+      }
+    };
+  }, [quickEntryOpen]);
 
   // C7: Silently register a rotated browser push subscription if permission is granted.
   useEffect(() => {
@@ -221,7 +253,7 @@ export function AppShell({
           </div>
         </header>
 
-        <main className="mx-auto w-full max-w-3xl flex-1 px-4 pt-8 pb-32 md:px-8 md:py-10">
+        <main className="mx-auto w-full max-w-3xl flex-1 px-4 pt-8 pb-[calc(10rem+env(safe-area-inset-bottom,0px))] md:px-8 md:py-10">
           {children}
         </main>
       </div>
@@ -232,7 +264,7 @@ export function AppShell({
         size="icon"
         aria-label={tNav("quickAdd")}
         onClick={() => setQuickEntryOpen(true)}
-        className="fixed end-4 bottom-20 z-30 size-14 rounded-full shadow-lg md:hidden"
+        className="fixed end-4 bottom-[calc(5rem+env(safe-area-inset-bottom,0px))] z-30 size-14 rounded-full shadow-lg md:hidden"
       >
         <Plus className="size-6" aria-hidden="true" />
       </Button>
@@ -240,7 +272,7 @@ export function AppShell({
       {/* Bottom navigation on narrow screens */}
       <nav
         aria-label={tNav("primaryLabel")}
-        className="fixed inset-x-0 bottom-0 z-30 border-t border-border bg-background/95 backdrop-blur md:hidden"
+        className="fixed inset-x-0 bottom-0 z-30 border-t border-border bg-background/95 pb-[env(safe-area-inset-bottom,0px)] backdrop-blur md:hidden"
       >
         <ul className="grid grid-cols-5">
           {NAV_ITEMS.map(({ href, key, icon: Icon }) => {

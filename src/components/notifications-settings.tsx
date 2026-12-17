@@ -54,9 +54,11 @@ export function NotificationsSettings({
     useState<BrowserSupportState>("checking");
   const [currentEndpoint, setCurrentEndpoint] = useState<string | null>(null);
 
-  const [togglingDevice, setTogglingDevice] = useState(false);
+  const [toggleAction, setToggleAction] = useState<
+    "enabling" | "disabling" | null
+  >(null);
+  const togglingDevice = toggleAction !== null;
   const [deviceError, setDeviceError] = useState<string | null>(null);
-  const [deviceNotice, setDeviceNotice] = useState<string | null>(null);
 
   const [testing, setTesting] = useState(false);
   const [testNotice, setTestNotice] = useState<string | null>(null);
@@ -122,8 +124,9 @@ export function NotificationsSettings({
   async function handleEnableDevice() {
     if (!configured || !vapidPublicKey) return;
     setDeviceError(null);
-    setDeviceNotice(null);
-    setTogglingDevice(true);
+    setTestNotice(null);
+    setTestError(null);
+    setToggleAction("enabling");
 
     try {
       // Request browser permission ONLY after explicit user action.
@@ -153,19 +156,19 @@ export function NotificationsSettings({
       }
 
       setCurrentEndpoint(regResult.subscription.endpoint);
-      setDeviceNotice(t("deviceEnabledStatus"));
       await refreshState();
     } catch {
       setDeviceError(t("subscribeError"));
     } finally {
-      setTogglingDevice(false);
+      setToggleAction(null);
     }
   }
 
   async function handleDisableDevice() {
     setDeviceError(null);
-    setDeviceNotice(null);
-    setTogglingDevice(true);
+    setTestNotice(null);
+    setTestError(null);
+    setToggleAction("disabling");
 
     try {
       const sub = await getExistingPushSubscription();
@@ -189,13 +192,12 @@ export function NotificationsSettings({
         await sub.unsubscribe().catch(() => {});
       }
 
-      setCurrentEndpoint(null);
-      setDeviceNotice(t("deviceDisabledStatus"));
       await refreshState();
+      setCurrentEndpoint(null);
     } catch {
       setDeviceError(t("unsubscribeError"));
     } finally {
-      setTogglingDevice(false);
+      setToggleAction(null);
     }
   }
 
@@ -286,7 +288,11 @@ export function NotificationsSettings({
       }
       const data = (await res.json()) as { settings: NotificationSettings };
       setSettings(data.settings);
-      setPrefsNotice(t("preferencesSaved"));
+      setPrefsNotice(
+        isThisDeviceSubscribed
+          ? t("preferencesSaved")
+          : t("preferencesSavedNotSubscribed"),
+      );
     } catch {
       setPrefsError(t("preferencesError"));
     } finally {
@@ -369,13 +375,13 @@ export function NotificationsSettings({
                 </div>
               ) : browserState === "ready" ? (
                 <div className="space-y-4">
-                  <p className="text-sm text-muted-foreground">
+                  <p role="status" className="text-sm text-muted-foreground">
                     {isThisDeviceSubscribed
                       ? t("deviceEnabledStatus")
                       : t("deviceDisabledStatus")}
                   </p>
                   <div className="flex flex-wrap gap-3">
-                    {isThisDeviceSubscribed ? (
+                    {isThisDeviceSubscribed || toggleAction === "disabling" ? (
                       <Button
                         type="button"
                         variant="outline"
@@ -384,7 +390,7 @@ export function NotificationsSettings({
                       >
                         <BellOff className="size-4" aria-hidden="true" />
                         <span>
-                          {togglingDevice
+                          {toggleAction === "disabling"
                             ? t("disablingButton")
                             : t("disableButton")}
                         </span>
@@ -397,7 +403,7 @@ export function NotificationsSettings({
                       >
                         <Bell className="size-4" aria-hidden="true" />
                         <span>
-                          {togglingDevice
+                          {toggleAction === "enabling"
                             ? t("enablingButton")
                             : t("enableButton")}
                         </span>
@@ -421,11 +427,6 @@ export function NotificationsSettings({
                 </div>
               ) : null}
 
-              {deviceNotice ? (
-                <p role="status" className="text-sm text-muted-foreground">
-                  {deviceNotice}
-                </p>
-              ) : null}
               {deviceError ? (
                 <p role="alert" className="text-sm text-destructive">
                   {deviceError}
@@ -460,8 +461,7 @@ export function NotificationsSettings({
                 onSubmit={(e) => void handleSavePreferences(e)}
                 className="space-y-6"
               >
-                <fieldset className="space-y-5 border-0 p-0">
-                  <legend className="sr-only">{t("preferencesTitle")}</legend>
+                <div className="space-y-5">
 
                   {/* Daily check-in */}
                   <div className="space-y-3 rounded-xl border border-border p-4">
@@ -679,7 +679,7 @@ export function NotificationsSettings({
                       </div>
                     ) : null}
                   </div>
-                </fieldset>
+                </div>
 
                 {prefsNotice ? (
                   <p role="status" className="text-sm text-muted-foreground">

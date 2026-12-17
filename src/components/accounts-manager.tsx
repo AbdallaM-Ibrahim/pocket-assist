@@ -14,6 +14,7 @@ import {
 } from "react";
 import { Amount } from "@/components/amount";
 import { AmountInput } from "@/components/amount-input";
+import { NameLengthCounter } from "@/components/name-length-counter";
 import { Button } from "@/components/ui/button";
 import {
   Card,
@@ -89,6 +90,7 @@ export function AccountsManager({
   const [certAmountInput, setCertAmountInput] = useState("");
   const [certPercentInput, setCertPercentInput] = useState("");
   const [certEndDateInput, setCertEndDateInput] = useState("");
+  const [certOpen, setCertOpen] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
   const [listError, setListError] = useState<string | null>(null);
@@ -134,6 +136,7 @@ export function AccountsManager({
     setCertAmountInput("");
     setCertPercentInput("");
     setCertEndDateInput("");
+    setCertOpen(false);
     setFormError(null);
     setModalOpen(true);
   };
@@ -163,6 +166,12 @@ export function AccountsManager({
     );
     setCertPercentInput(acc.certificatePercentage ?? "");
     setCertEndDateInput(acc.certificateEndDate ?? "");
+    setCertOpen(
+      acc.certificateAmountMinor !== null ||
+        (acc.certificatePercentage !== null &&
+          acc.certificatePercentage.trim().length > 0) ||
+        acc.certificateEndDate !== null,
+    );
     setFormError(null);
     setModalOpen(true);
   };
@@ -212,6 +221,10 @@ export function AccountsManager({
     const trimmedName = name.trim();
     if (!trimmedName) {
       setFormError(t("validationName"));
+      return;
+    }
+    if (trimmedName.length > 100) {
+      setFormError(tCommon("nameTooLong", { max: 100 }));
       return;
     }
 
@@ -443,7 +456,7 @@ export function AccountsManager({
                           <div className="flex items-start justify-between gap-4">
                             <div className="min-w-0 space-y-1">
                               <div className="flex flex-wrap items-center gap-2">
-                                <span className="font-medium text-foreground">
+                                <span className="min-w-0 max-w-full break-words [overflow-wrap:anywhere] font-medium text-foreground">
                                   {acc.name}
                                 </span>
                                 <span className="rounded-md bg-muted px-1.5 py-0.5 text-xs font-mono text-muted-foreground">
@@ -744,11 +757,21 @@ export function AccountsManager({
               id={`${formIdPrefix}-name`}
               type="text"
               required
-              maxLength={100}
               value={name}
+              aria-invalid={name.trim().length > 100 ? "true" : undefined}
+              aria-describedby={
+                name.trim().length > 100
+                  ? `${formIdPrefix}-name-err`
+                  : undefined
+              }
               onChange={(e) => setName(e.target.value)}
               placeholder={t("namePlaceholder")}
               className="min-h-11 text-base"
+            />
+            <NameLengthCounter
+              value={name}
+              max={100}
+              errorId={`${formIdPrefix}-name-err`}
             />
           </div>
 
@@ -949,67 +972,79 @@ export function AccountsManager({
                 )}
               </div>
 
-              <div className="grid gap-3 sm:grid-cols-2">
-                <div className="space-y-1.5">
-                  <label
-                    htmlFor={`${formIdPrefix}-cert-amt`}
-                    className="block text-sm font-medium"
-                  >
-                    {t("certificateAmountLabel")}
-                  </label>
-                  <AmountInput
-                    id={`${formIdPrefix}-cert-amt`}
-                    value={certAmountInput}
-                    onChange={(e) => setCertAmountInput(e.target.value)}
-                    placeholder="0.00"
-                    className="min-h-11 text-base"
-                  />
+              <details
+                open={certOpen}
+                onToggle={(e) => setCertOpen(e.currentTarget.open)}
+                className="rounded-lg border border-border bg-background/60"
+              >
+                <summary className="cursor-pointer select-none px-3.5 py-2.5 text-sm font-medium text-foreground hover:bg-muted/40">
+                  {t("certificateSectionToggle")}
+                </summary>
+                <div className="space-y-4 border-t border-border p-3.5">
+                  <div className="grid gap-3 sm:grid-cols-2">
+                    <div className="space-y-1.5">
+                      <label
+                        htmlFor={`${formIdPrefix}-cert-amt`}
+                        className="block text-sm font-medium"
+                      >
+                        {t("certificateAmountLabel")}
+                      </label>
+                      <AmountInput
+                        id={`${formIdPrefix}-cert-amt`}
+                        currency={currency}
+                        value={certAmountInput}
+                        onChange={(e) => setCertAmountInput(e.target.value)}
+                        placeholder="0.00"
+                        className="min-h-11 text-base"
+                      />
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <label
+                        htmlFor={`${formIdPrefix}-cert-pct`}
+                        className="block text-sm font-medium"
+                      >
+                        {t("certificatePercentageLabel")}
+                      </label>
+                      <Input
+                        id={`${formIdPrefix}-cert-pct`}
+                        type="text"
+                        inputMode="decimal"
+                        value={certPercentInput}
+                        onChange={(e) => setCertPercentInput(e.target.value)}
+                        placeholder="80"
+                        className="min-h-11 text-base"
+                      />
+                    </div>
+                  </div>
+
+                  {derivedLimitPreview !== null ? (
+                    <p className="flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
+                      <span>{t("derivedLimitHint")}</span>
+                      <Amount
+                        minorUnits={derivedLimitPreview}
+                        currency={currency.trim().toUpperCase()}
+                      />
+                    </p>
+                  ) : null}
+
+                  <div className="space-y-1.5">
+                    <label
+                      htmlFor={`${formIdPrefix}-cert-end`}
+                      className="block text-sm font-medium"
+                    >
+                      {t("certificateEndDateLabel")}
+                    </label>
+                    <Input
+                      id={`${formIdPrefix}-cert-end`}
+                      type="date"
+                      value={certEndDateInput}
+                      onChange={(e) => setCertEndDateInput(e.target.value)}
+                      className="min-h-11 text-base"
+                    />
+                  </div>
                 </div>
-
-                <div className="space-y-1.5">
-                  <label
-                    htmlFor={`${formIdPrefix}-cert-pct`}
-                    className="block text-sm font-medium"
-                  >
-                    {t("certificatePercentageLabel")}
-                  </label>
-                  <Input
-                    id={`${formIdPrefix}-cert-pct`}
-                    type="text"
-                    inputMode="decimal"
-                    value={certPercentInput}
-                    onChange={(e) => setCertPercentInput(e.target.value)}
-                    placeholder="80"
-                    className="min-h-11 text-base"
-                  />
-                </div>
-              </div>
-
-              {derivedLimitPreview !== null ? (
-                <p className="flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
-                  <span>{t("derivedLimitHint")}</span>
-                  <Amount
-                    minorUnits={derivedLimitPreview}
-                    currency={currency.trim().toUpperCase()}
-                  />
-                </p>
-              ) : null}
-
-              <div className="space-y-1.5">
-                <label
-                  htmlFor={`${formIdPrefix}-cert-end`}
-                  className="block text-sm font-medium"
-                >
-                  {t("certificateEndDateLabel")}
-                </label>
-                <Input
-                  id={`${formIdPrefix}-cert-end`}
-                  type="date"
-                  value={certEndDateInput}
-                  onChange={(e) => setCertEndDateInput(e.target.value)}
-                  className="min-h-11 text-base"
-                />
-              </div>
+              </details>
             </div>
           ) : null}
 

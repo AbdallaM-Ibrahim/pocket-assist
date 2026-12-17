@@ -14,6 +14,7 @@ import {
 import { Amount } from "@/components/amount";
 import { AmountInput } from "@/components/amount-input";
 import { useHideAmounts } from "@/components/hide-amounts-provider";
+import { NameLengthCounter } from "@/components/name-length-counter";
 import { useOfflineQueue } from "@/components/offline-provider";
 import { Button } from "@/components/ui/button";
 import {
@@ -248,6 +249,10 @@ export function PlanOverviewSections({
       setGoalError(t("validationName"));
       return;
     }
+    if (trimmed.length > 100) {
+      setGoalError(tCommon("nameTooLong", { max: 100 }));
+      return;
+    }
     if (!targetMinor || targetMinor <= 0) {
       setGoalError(t("validationAmount"));
       return;
@@ -354,31 +359,108 @@ export function PlanOverviewSections({
             <div
               role="status"
               className={cn(
-                "flex flex-wrap items-center justify-between gap-3 rounded-xl border px-4 py-3 text-sm",
+                "space-y-3 rounded-xl border px-4 py-3.5 text-sm",
                 affordResult.verdict === "safe" &&
                   "border-border bg-muted/30 text-foreground",
                 affordResult.verdict === "tight" &&
                   "border-amber-500/40 bg-amber-500/10 text-foreground",
                 affordResult.verdict === "short" &&
-                  "border-destructive/40 bg-destructive/10 text-destructive",
+                  "border-destructive/40 bg-destructive/10 text-foreground",
               )}
             >
-              <span className="font-semibold">
-                {affordResult.verdict === "safe"
-                  ? t("affordSafe")
-                  : affordResult.verdict === "tight"
-                    ? t("affordTight")
-                    : t("affordShort")}
-              </span>
-              <span className="flex items-center gap-1.5 text-xs text-muted-foreground">
-                <span>{t("affordLowestLabel")}:</span>
-                <span className="font-semibold text-foreground">
-                  <Amount
-                    minorUnits={affordResult.projectedLowestMinor}
-                    currency={currency}
-                  />
-                </span>
-              </span>
+              <div className="space-y-0.5">
+                <p
+                  className={cn(
+                    "font-semibold",
+                    affordResult.verdict === "tight" &&
+                      "text-amber-700 dark:text-amber-400",
+                    affordResult.verdict === "short" && "text-destructive",
+                  )}
+                >
+                  {affordResult.verdict === "safe"
+                    ? t("affordSafe")
+                    : affordResult.verdict === "tight"
+                      ? t("affordTight")
+                      : t("affordShort")}
+                </p>
+                <p className="text-xs text-muted-foreground">
+                  {affordResult.verdict === "safe"
+                    ? t("affordSafeExplanation")
+                    : affordResult.verdict === "tight"
+                      ? t.rich("affordTightExplanation", {
+                          shortfall: () => (
+                            <Amount
+                              minorUnits={Math.abs(
+                                affordResult.projectedLowestMinor,
+                              )}
+                              currency={currency}
+                            />
+                          ),
+                        })
+                      : t("affordShortExplanation")}
+                </p>
+              </div>
+
+              <dl className="divide-y divide-border/70 border-t border-border/70 pt-1 text-xs">
+                <div className="flex items-center justify-between gap-3 py-1.5">
+                  <dt className="text-muted-foreground">
+                    {t("affordLineSafeNow")}
+                  </dt>
+                  <dd className="shrink-0 font-medium text-foreground">
+                    <Amount
+                      minorUnits={affordResult.safeToSpendMinor}
+                      currency={currency}
+                    />
+                  </dd>
+                </div>
+                <div className="flex items-center justify-between gap-3 py-1.5">
+                  <dt className="text-muted-foreground">
+                    {t("affordLinePurchase")}
+                  </dt>
+                  <dd className="shrink-0 font-medium text-foreground">
+                    −{" "}
+                    <Amount
+                      minorUnits={affordResult.purchaseMinor}
+                      currency={currency}
+                    />
+                  </dd>
+                </div>
+                <div className="flex items-center justify-between gap-3 py-1.5">
+                  <dt className="min-w-0 text-muted-foreground">
+                    {t.rich("affordLineUsualSpend", {
+                      daily: () => (
+                        <Amount
+                          minorUnits={affordResult.dailySpendUsedMinor}
+                          currency={currency}
+                        />
+                      ),
+                      days: affordResult.daysLeft,
+                    })}
+                  </dt>
+                  <dd className="shrink-0 font-medium text-foreground">
+                    −{" "}
+                    <Amount
+                      minorUnits={affordResult.usualSpendingUntilSalaryMinor}
+                      currency={currency}
+                    />
+                  </dd>
+                </div>
+                <div className="flex items-center justify-between gap-3 pt-2 text-sm font-semibold">
+                  <dt>{t("affordLineProjectedLowest")}</dt>
+                  <dd
+                    className={cn(
+                      "shrink-0",
+                      affordResult.projectedLowestMinor < 0 &&
+                        "text-destructive",
+                    )}
+                  >
+                    <Amount
+                      minorUnits={affordResult.projectedLowestMinor}
+                      currency={currency}
+                    />
+                  </dd>
+                </div>
+              </dl>
             </div>
           ) : null}
         </CardContent>
@@ -512,7 +594,7 @@ export function PlanOverviewSections({
           ) : (
             <div className="space-y-3">
               <div className="flex flex-wrap items-baseline justify-between gap-2">
-                <p className="text-base font-semibold text-foreground">
+                <p className="min-w-0 max-w-full break-words [overflow-wrap:anywhere] text-base font-semibold text-foreground">
                   {plan.goal.name}
                 </p>
                 <span className="rounded-md bg-muted px-2 py-0.5 text-xs font-medium text-foreground">
@@ -644,6 +726,11 @@ export function PlanOverviewSections({
         }
       >
         <form onSubmit={handlePotSubmit} className="space-y-4">
+          {potModalKind === "invest" ? (
+            <p className="text-xs text-muted-foreground">
+              {t("potInvestHelp")}
+            </p>
+          ) : null}
           <div className="space-y-1.5">
             <label
               htmlFor={`${idPrefix}-pot-amt`}
@@ -714,11 +801,21 @@ export function PlanOverviewSections({
               id={`${idPrefix}-goal-name`}
               type="text"
               required
-              maxLength={100}
               value={goalName}
+              aria-invalid={goalName.trim().length > 100 ? "true" : undefined}
+              aria-describedby={
+                goalName.trim().length > 100
+                  ? `${idPrefix}-goal-name-err`
+                  : undefined
+              }
               onChange={(e) => setGoalName(e.target.value)}
               placeholder={t("goalNamePlaceholder")}
               className="min-h-11 text-base"
+            />
+            <NameLengthCounter
+              value={goalName}
+              max={100}
+              errorId={`${idPrefix}-goal-name-err`}
             />
           </div>
           <div className="space-y-1.5">
