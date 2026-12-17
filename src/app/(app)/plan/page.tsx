@@ -1,15 +1,7 @@
 import { redirect } from "next/navigation";
 import { PlanManager } from "@/components/plan-manager";
-import {
-  getUserCurrenciesNeedingDailyRates,
-  listAccountOptions,
-} from "@/server/accounts";
 import { getSessionUser } from "@/server/api-auth";
-import { listCategories } from "@/server/categories";
-import { getPlanSummary } from "@/server/plan";
-import { getRatesToHome } from "@/server/rates";
-import { listRecurringItems, listUpcoming } from "@/server/recurring";
-import { getCachedUserSettings } from "@/server/users";
+import { getPlanPageData } from "@/server/plan";
 
 export default async function PlanPage() {
   const user = await getSessionUser();
@@ -17,42 +9,21 @@ export default async function PlanPage() {
     redirect("/sign-in");
   }
 
-  const settings = await getCachedUserSettings(user.id);
-  const currenciesNeedingDaily = await getUserCurrenciesNeedingDailyRates(
-    user.id,
-    settings.homeCurrency,
-    settings.activeCurrencies,
-  );
-
-  const [plan, upcomingRes, recurringRes, accounts, categories, ratesMap] =
-    await Promise.all([
-      getPlanSummary(user.id),
-      listUpcoming(user.id, settings.homeCurrency, {
-        days: 30,
-        timeZone: settings.timezone,
-        activeCurrencies: settings.activeCurrencies,
-      }),
-      listRecurringItems(user.id, settings.homeCurrency, {
-        timeZone: settings.timezone,
-        activeCurrencies: settings.activeCurrencies,
-      }),
-      listAccountOptions(user.id, { includeArchived: false }),
-      listCategories(user.id),
-      getRatesToHome(settings.homeCurrency, currenciesNeedingDaily),
-    ]);
+  // N8: Single consistent REPEATABLE READ snapshot shared across Plan sections.
+  const data = await getPlanPageData(user.id);
 
   return (
     <PlanManager
-      initialPlan={plan}
-      initialUpcoming={upcomingRes.items}
-      initialItems={recurringRes.items}
-      initialBurn={recurringRes.subscriptionBurn}
-      accounts={accounts}
-      categories={categories}
-      rates={Array.from(ratesMap.values())}
-      homeCurrency={settings.homeCurrency}
-      activeCurrencies={settings.activeCurrencies}
-      todayIso={plan.todayIso}
+      initialPlan={data.plan}
+      initialUpcoming={data.upcomingItems}
+      initialItems={data.recurringItems}
+      initialBurn={data.subscriptionBurn}
+      accounts={data.activeAccountOptions}
+      categories={data.categories}
+      rates={data.rates}
+      homeCurrency={data.settings.homeCurrency}
+      activeCurrencies={data.settings.activeCurrencies}
+      todayIso={data.plan.todayIso}
     />
   );
 }

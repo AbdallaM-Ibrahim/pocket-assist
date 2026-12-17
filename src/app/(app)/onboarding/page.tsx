@@ -11,12 +11,14 @@ export default async function OnboardingPage() {
     redirect("/sign-in");
   }
 
-  const accounts = await listAccountOptions(user.id, { includeArchived: false });
-  if (accounts.length > 0) {
+  const [settings, accounts] = await Promise.all([
+    getCachedUserSettings(user.id),
+    listAccountOptions(user.id, { includeArchived: true }),
+  ]);
+
+  if (settings.onboardingCompletedAt !== null || accounts.length > 0) {
     redirect("/");
   }
-
-  const settings = await getCachedUserSettings(user.id);
 
   return (
     <OnboardingWizard

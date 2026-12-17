@@ -41,10 +41,13 @@ export async function DELETE(
     return NextResponse.json({ error: "Pot entry not found" }, { status: 404 });
   }
 
-  const deleted = await deletePotEntry(auth.user.id, id);
-  if (!deleted) {
-    return NextResponse.json({ error: "Pot entry not found" }, { status: 404 });
+  const result = await deletePotEntry(auth.user.id, id);
+  if (!result.ok) {
+    return NextResponse.json(
+      { error: result.error, code: result.code },
+      { status: result.status },
+    );
   }
 
-  return NextResponse.json({ deleted: true });
+  return NextResponse.json({ deleted: true, balanceMinor: result.balanceMinor });
 }

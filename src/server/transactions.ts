@@ -24,6 +24,7 @@ import { db } from "./db";
 import {
   category,
   financialAccount,
+  period,
   transaction,
   type FinancialAccountRow,
   type TransactionRow,
@@ -358,6 +359,40 @@ class BalanceOverflowRollback extends Error {
   }
 }
 
+class ArchivedCreditOwesRollback extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "ArchivedCreditOwesRollback";
+  }
+}
+
+export async function verifyArchivedCreditZeroBalanceTx(
+  tx: DbOrTx,
+  userId: string,
+  accounts: readonly FinancialAccountRow[],
+): Promise<void> {
+  const archivedCredits = accounts.filter(
+    (a) => a.archived && a.type === "credit",
+  );
+  if (archivedCredits.length === 0) return;
+
+  const deltas = await getAccountDeltasSql(
+    userId,
+    archivedCredits.map((a) => a.id),
+    tx,
+  );
+  for (const acc of archivedCredits) {
+    const delta = deltas.get(acc.id);
+    const txDelta = delta ? delta.credit : BigInt(0);
+    const balance = BigInt(acc.openingBalanceMinor) + txDelta;
+    if (balance > BigInt(0)) {
+      throw new ArchivedCreditOwesRollback(
+        "This change would leave an archived credit account owing money. Restore the account first.",
+      );
+    }
+  }
+}
+
 export async function verifyAccountsBalanceSafeTx(
   tx: DbOrTx,
   userId: string,
@@ -399,7 +434,7 @@ export async function verifyAccountsBalanceSafeTx(
   }
 }
 
-async function validateAndResolveTransactionValuesTx(
+export async function validateAndResolveTransactionValuesTx(
   tx: DbOrTx,
   userId: string,
   settings: {
@@ -421,6 +456,11 @@ async function validateAndResolveTransactionValuesTx(
     originalCurrency: string | null;
   },
   extraAccountIdsToLock: readonly string[] = [],
+  options?: {
+    isNew?: boolean;
+    existingAccountId?: string;
+    existingDestinationAccountId?: string | null;
+  },
 ): Promise<ValidationError | ResolvedTxValues> {
   if (!isBoundedIsoDate(input.occurredOn)) {
     return {
@@ -485,6 +525,19 @@ async function validateAndResolveTransactionValuesTx(
     return { ok: false, status: 404, error: "Account not found" };
   }
 
+  const isNew = options?.isNew ?? false;
+  if (
+    sourceAccount.archived &&
+    (isNew || sourceAccount.id !== options?.existingAccountId)
+  ) {
+    return {
+      ok: false,
+      status: 400,
+      code: "ACCOUNT_ARCHIVED",
+      error: "Cannot post a transaction to an archived account",
+    };
+  }
+
   if (input.type === "transfer") {
     if (!input.destinationAccountId) {
       return {
@@ -504,6 +557,17 @@ async function validateAndResolveTransactionValuesTx(
     const destAccount = accountById.get(input.destinationAccountId);
     if (!destAccount) {
       return { ok: false, status: 404, error: "Destination account not found" };
+    }
+    if (
+      destAccount.archived &&
+      (isNew || destAccount.id !== options?.existingDestinationAccountId)
+    ) {
+      return {
+        ok: false,
+        status: 400,
+        code: "ACCOUNT_ARCHIVED",
+        error: "Cannot transfer to an archived account",
+      };
     }
 
     let destinationAmountMinor: number;
@@ -682,6 +746,8 @@ export async function createTransaction(
           originalAmountMinor: input.originalAmountMinor ?? null,
           originalCurrency: input.originalCurrency ?? null,
         },
+        [],
+        { isNew: true },
       );
 
       if (!resolved.ok) {
@@ -787,6 +853,30 @@ export async function updateTransaction(
       }
 
       const nextType = input.type ?? existing.type;
+
+      // Check if this transaction is the salary transaction of a period (I1).
+      if (nextType !== "income") {
+        const [linkedPeriod] = await tx
+          .select({ id: period.id })
+          .from(period)
+          .where(
+            and(
+              eq(period.userId, userId),
+              eq(period.salaryTransactionId, id),
+            ),
+          )
+          .limit(1);
+        if (linkedPeriod) {
+          return {
+            ok: false as const,
+            status: 409,
+            code: "SALARY_TRANSACTION_TYPE_LOCKED",
+            error:
+              "The salary transaction that started a period must remain an income transaction",
+          };
+        }
+      }
+
       const resolved = await validateAndResolveTransactionValuesTx(
         tx,
         userId,
@@ -825,6 +915,11 @@ export async function updateTransaction(
             ? [existing.destinationAccountId]
             : []),
         ],
+        {
+          isNew: false,
+          existingAccountId: existing.accountId,
+          existingDestinationAccountId: existing.destinationAccountId,
+        },
       );
 
       if (!resolved.ok) {
@@ -853,6 +948,11 @@ export async function updateTransaction(
         settings.homeCurrency,
         resolved.lockedAccounts,
       );
+      await verifyArchivedCreditZeroBalanceTx(
+        tx,
+        userId,
+        resolved.lockedAccounts,
+      );
 
       const [hydrated] = await hydrateTransactions(userId, [updatedRow], tx);
       if (!hydrated) {
@@ -870,6 +970,14 @@ export async function updateTransaction(
         error: err.message,
       };
     }
+    if (err instanceof ArchivedCreditOwesRollback) {
+      return {
+        ok: false,
+        status: 409,
+        code: "ARCHIVED_CREDIT_OWES_MONEY",
+        error: err.message,
+      };
+    }
     throw err;
   }
 }
@@ -877,21 +985,107 @@ export async function updateTransaction(
 /**
  * Soft-deletes a transaction so a replayed create with the same id never
  * resurrects it (S4).
+ * I1: Rejects deleting the salary transaction that started a period (409).
+ * I4: Rejects deleting a transaction if it would leave an archived credit
+ *     account owing money (409).
  */
 export async function deleteTransaction(
   userId: string,
   id: string,
-): Promise<boolean> {
-  const updated = await db
-    .update(transaction)
-    .set({ deletedAt: new Date() })
-    .where(
-      and(
-        eq(transaction.userId, userId),
-        eq(transaction.id, id),
-        isNull(transaction.deletedAt),
-      ),
-    )
-    .returning({ id: transaction.id });
-  return updated.length > 0;
+): Promise<
+  | { ok: true }
+  | { ok: false; status: number; code?: string; error: string }
+> {
+  try {
+    return await db.transaction(async (tx) => {
+      await lockUserSettingsTx(tx, userId);
+
+      const [existing] = await tx
+        .select()
+        .from(transaction)
+        .where(
+          and(
+            eq(transaction.userId, userId),
+            eq(transaction.id, id),
+            isNull(transaction.deletedAt),
+          ),
+        )
+        .for("update");
+
+      if (!existing) {
+        return {
+          ok: false as const,
+          status: 404,
+          code: "NOT_FOUND",
+          error: "Transaction not found",
+        };
+      }
+
+      const [linkedPeriod] = await tx
+        .select({ id: period.id })
+        .from(period)
+        .where(
+          and(
+            eq(period.userId, userId),
+            eq(period.salaryTransactionId, id),
+          ),
+        )
+        .limit(1);
+
+      if (linkedPeriod) {
+        return {
+          ok: false as const,
+          status: 409,
+          code: "SALARY_TRANSACTION_LOCKED",
+          error:
+            "The salary transaction that started a period cannot be deleted on its own",
+        };
+      }
+
+      const accountIdsToLock = Array.from(
+        new Set(
+          [existing.accountId, existing.destinationAccountId].filter(
+            (v): v is string => Boolean(v),
+          ),
+        ),
+      );
+
+      const lockedAccounts = await tx
+        .select()
+        .from(financialAccount)
+        .where(
+          and(
+            eq(financialAccount.userId, userId),
+            inArray(financialAccount.id, accountIdsToLock),
+          ),
+        )
+        .orderBy(asc(financialAccount.id))
+        .for("update");
+
+      await tx
+        .update(transaction)
+        .set({ deletedAt: new Date() })
+        .where(
+          and(
+            eq(transaction.userId, userId),
+            eq(transaction.id, id),
+            isNull(transaction.deletedAt),
+          ),
+        );
+
+      await verifyArchivedCreditZeroBalanceTx(tx, userId, lockedAccounts);
+
+      return { ok: true as const };
+    });
+  } catch (err) {
+    if (err instanceof ArchivedCreditOwesRollback) {
+      return {
+        ok: false,
+        status: 409,
+        code: "ARCHIVED_CREDIT_OWES_MONEY",
+        error: err.message,
+      };
+    }
+    throw err;
+  }
 }

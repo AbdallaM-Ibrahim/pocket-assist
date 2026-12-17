@@ -1,16 +1,19 @@
 "use client";
 
+import { useRouter } from "next/navigation";
 import { useEffect, useRef } from "react";
+import { notifyDataChanged } from "@/lib/events";
 
 /**
  * Sends the browser's IANA timezone once after sign-in if the user's timezone
- * setting has not been persisted yet (C1).
+ * setting has not been persisted yet (C1, U1), then refreshes date-dependent data.
  */
 export function TimezoneSync({
   initialTimezone,
 }: {
   initialTimezone: string | null;
 }) {
+  const router = useRouter();
   const sentRef = useRef(false);
 
   useEffect(() => {
@@ -29,12 +32,15 @@ export function TimezoneSync({
       .then((res) => {
         if (!res.ok) {
           sentRef.current = false;
+          return;
         }
+        notifyDataChanged();
+        router.refresh();
       })
       .catch(() => {
         sentRef.current = false;
       });
-  }, [initialTimezone]);
+  }, [initialTimezone, router]);
 
   return null;
 }

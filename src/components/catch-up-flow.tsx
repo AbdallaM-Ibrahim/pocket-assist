@@ -21,7 +21,10 @@ import {
   minorUnitsToDecimalString,
   parseDecimalToMinorUnits,
 } from "@/domain/money";
-import { computeCatchUpAdjustments } from "@/domain/plan";
+import {
+  computeCatchUpAdjustments,
+  computeCatchUpSpendingGap,
+} from "@/domain/plan";
 import type { ApiAccount, ApiCategory } from "@/lib/api-types";
 import { notifyDataChanged } from "@/lib/events";
 
@@ -63,8 +66,11 @@ export function CatchUpFlow({
     return initial;
   });
 
+  // I5: Track only accounts the user explicitly confirmed or changed.
+  const [confirmedIds, setConfirmedIds] = useState<Set<string>>(() => new Set());
   const [namedSpends, setNamedSpends] = useState<NamedSpendDraft[]>([]);
   const [submitting, setSubmitting] = useState(false);
+  const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
   const [error, setError] = useState<string | null>(null);
 
   const expenseCategories = useMemo(
@@ -72,7 +78,24 @@ export function CatchUpFlow({
     [categories],
   );
 
-  // Live gap calculation using the shared domain rule
+  // Per-account spending gap (non-negative BigInt) before named spends.
+  const spendingGapByAccount = useMemo(() => {
+    const map = new Map<string, bigint>();
+    for (const acc of accounts) {
+      const parsed = parseDecimalToMinorUnits(
+        enteredByAccount[acc.id] ?? "",
+        acc.currency,
+      );
+      const entered = parsed ?? acc.balanceMinor;
+      map.set(
+        acc.id,
+        computeCatchUpSpendingGap(acc.type, acc.balanceMinor, entered),
+      );
+    }
+    return map;
+  }, [accounts, enteredByAccount]);
+
+  // Live gap calculation using the shared domain rule (never produces artificial positive adjustment when spends exceed gap).
   const liveGapByAccount = useMemo(() => {
     const accInputs = accounts.map((acc) => {
       const parsed = parseDecimalToMinorUnits(
@@ -102,19 +125,60 @@ export function CatchUpFlow({
       })
       .filter((v): v is NonNullable<typeof v> => v !== null);
 
-    const adjustments = computeCatchUpAdjustments(accInputs, parsedSpends);
+    // Clamp displayed named spend totals to each account's spending gap so UI never displays an artificial positive adjustment.
+    const clampedSpends: typeof parsedSpends = [];
+    const usedByAccount = new Map<string, bigint>();
+    for (const spend of parsedSpends) {
+      const maxGap = spendingGapByAccount.get(spend.accountId) ?? BigInt(0);
+      const alreadyUsed = usedByAccount.get(spend.accountId) ?? BigInt(0);
+      const remaining = maxGap > alreadyUsed ? maxGap - alreadyUsed : BigInt(0);
+      if (remaining <= BigInt(0)) continue;
+      const take =
+        BigInt(spend.amountMinor) <= remaining
+          ? spend.amountMinor
+          : Number(remaining);
+      usedByAccount.set(spend.accountId, alreadyUsed + BigInt(take));
+      clampedSpends.push({ ...spend, amountMinor: take });
+    }
+
+    const adjustments = computeCatchUpAdjustments(accInputs, clampedSpends);
     return new Map(
       adjustments.map((a) => [a.accountId, a.adjustmentAmountMinor]),
     );
-  }, [accounts, enteredByAccount, namedSpends]);
+  }, [accounts, enteredByAccount, namedSpends, spendingGapByAccount]);
+
+  function clearFieldError(fieldId: string) {
+    setFieldErrors((prev) => {
+      if (!(fieldId in prev)) return prev;
+      const next = { ...prev };
+      delete next[fieldId];
+      return next;
+    });
+  }
+
+  function focusField(fieldId: string) {
+    requestAnimationFrame(() => {
+      document.getElementById(fieldId)?.focus();
+    });
+  }
 
   function addNamedSpend() {
     if (accounts.length === 0) return;
+    // Prefer an account that is confirmed and has a spending gap.
+    const preferred =
+      accounts.find(
+        (a) =>
+          confirmedIds.has(a.id) &&
+          (spendingGapByAccount.get(a.id) ?? BigInt(0)) > BigInt(0),
+      ) ??
+      accounts.find((a) => confirmedIds.has(a.id)) ??
+      accounts[0];
+
     setNamedSpends((prev) => [
       ...prev,
       {
         key: crypto.randomUUID(),
-        accountId: accounts[0].id,
+        accountId: preferred.id,
         amountInput: "",
         categoryId: expenseCategories[0]?.id ?? "",
         note: "",
@@ -125,36 +189,89 @@ export function CatchUpFlow({
   async function handleSubmit(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
     setError(null);
+    const nextFieldErrors: Record<string, string> = {};
+    let firstInvalidId: string | null = null;
+    const recordError = (fieldId: string, message: string) => {
+      if (!nextFieldErrors[fieldId]) {
+        nextFieldErrors[fieldId] = message;
+      }
+      if (!firstInvalidId) {
+        firstInvalidId = fieldId;
+      }
+    };
 
-    const accountPayload: { accountId: string; enteredBalanceMinor: number }[] =
-      [];
-    for (const acc of accounts) {
+    const selectedAccounts = accounts.filter((acc) => confirmedIds.has(acc.id));
+    if (selectedAccounts.length === 0) {
+      const firstId = accounts[0] ? `${idPrefix}-acc-${accounts[0].id}` : null;
+      if (firstId) {
+        recordError(firstId, t("validationSelectAccount"));
+      }
+      setFieldErrors(nextFieldErrors);
+      setError(t("validationSelectAccount"));
+      if (firstInvalidId) focusField(firstInvalidId);
+      return;
+    }
+
+    const accountPayload: {
+      accountId: string;
+      enteredBalanceMinor: number;
+      expectedCalculatedBalanceMinor: number;
+    }[] = [];
+
+    for (const acc of selectedAccounts) {
+      const inputId = `${idPrefix}-acc-${acc.id}`;
       const minor = parseDecimalToMinorUnits(
         enteredByAccount[acc.id] ?? "",
         acc.currency,
       );
       if (minor === null) {
-        setError(tCommon("errorGeneric"));
-        return;
+        recordError(inputId, t("validationBalance"));
+        continue;
       }
-      accountPayload.push({ accountId: acc.id, enteredBalanceMinor: minor });
+      accountPayload.push({
+        accountId: acc.id,
+        enteredBalanceMinor: minor,
+        expectedCalculatedBalanceMinor: acc.balanceMinor,
+      });
     }
 
+    const selectedIdSet = new Set(selectedAccounts.map((a) => a.id));
     const spendPayload: {
       accountId: string;
       amountMinor: number;
       categoryId: string | null;
       note: string | null;
     }[] = [];
-    for (const s of namedSpends) {
+    const spendTotalsByAccount = new Map<string, bigint>();
+
+    for (let idx = 0; idx < namedSpends.length; idx++) {
+      const s = namedSpends[idx];
       const acc = accounts.find((a) => a.id === s.accountId);
       if (!acc) continue;
       if (!s.amountInput.trim()) continue;
+      const amtId = `${idPrefix}-sp-amt-${idx}`;
+      const accSelectId = `${idPrefix}-sp-acc-${idx}`;
+
+      if (!selectedIdSet.has(s.accountId)) {
+        recordError(accSelectId, t("validationSelectAccount"));
+        continue;
+      }
+
       const minor = parseDecimalToMinorUnits(s.amountInput, acc.currency);
       if (!minor || minor <= 0) {
-        setError(tCommon("errorGeneric"));
-        return;
+        recordError(amtId, t("validationSpendAmount"));
+        continue;
       }
+
+      const nextTotal =
+        (spendTotalsByAccount.get(s.accountId) ?? BigInt(0)) + BigInt(minor);
+      const maxGap = spendingGapByAccount.get(s.accountId) ?? BigInt(0);
+      if (nextTotal > maxGap) {
+        recordError(amtId, t("validationSpendExceedsGap"));
+        continue;
+      }
+
+      spendTotalsByAccount.set(s.accountId, nextTotal);
       spendPayload.push({
         accountId: s.accountId,
         amountMinor: minor,
@@ -163,6 +280,13 @@ export function CatchUpFlow({
       });
     }
 
+    if (Object.keys(nextFieldErrors).length > 0) {
+      setFieldErrors(nextFieldErrors);
+      if (firstInvalidId) focusField(firstInvalidId);
+      return;
+    }
+
+    setFieldErrors({});
     setSubmitting(true);
     try {
       const res = await fetch("/api/v1/catch-up", {
@@ -176,6 +300,18 @@ export function CatchUpFlow({
         }),
       });
       if (!res.ok) {
+        const data = (await res.json().catch(() => null)) as {
+          code?: string;
+        } | null;
+        if (res.status === 409 && data?.code === "STALE_BALANCES") {
+          setError(t("staleBalancesError"));
+          router.refresh();
+          return;
+        }
+        if (data?.code === "NAMED_SPEND_EXCEEDS_GAP") {
+          setError(t("validationSpendExceedsGap"));
+          return;
+        }
         setError(tCommon("errorGeneric"));
         return;
       }
@@ -199,7 +335,7 @@ export function CatchUpFlow({
   }
 
   return (
-    <form onSubmit={handleSubmit} className="space-y-6">
+    <form onSubmit={handleSubmit} noValidate className="space-y-6">
       <div className="space-y-1">
         <Link
           href="/more"
@@ -221,6 +357,11 @@ export function CatchUpFlow({
           {accounts.map((acc) => {
             const gap = liveGapByAccount.get(acc.id) ?? 0;
             const inputId = `${idPrefix}-acc-${acc.id}`;
+            const errorId = `${inputId}-err`;
+            const confirmId = `${idPrefix}-confirm-${acc.id}`;
+            const isConfirmed = confirmedIds.has(acc.id);
+            const fieldErr = fieldErrors[inputId];
+
             return (
               <div
                 key={acc.id}
@@ -245,16 +386,46 @@ export function CatchUpFlow({
                 <div className="flex flex-wrap items-center gap-3">
                   <AmountInput
                     id={inputId}
-                    required
                     value={enteredByAccount[acc.id] ?? ""}
-                    onChange={(e) =>
+                    aria-invalid={fieldErr ? "true" : "false"}
+                    aria-describedby={fieldErr ? errorId : undefined}
+                    onChange={(e) => {
+                      const val = e.target.value;
                       setEnteredByAccount((prev) => ({
                         ...prev,
-                        [acc.id]: e.target.value,
-                      }))
-                    }
+                        [acc.id]: val,
+                      }));
+                      setConfirmedIds((prev) => {
+                        const next = new Set(prev);
+                        next.add(acc.id);
+                        return next;
+                      });
+                      clearFieldError(inputId);
+                    }}
                     className="min-h-11 max-w-xs text-base"
                   />
+                  <label
+                    htmlFor={confirmId}
+                    className="inline-flex min-h-10 cursor-pointer items-center gap-2 text-xs text-muted-foreground"
+                  >
+                    <input
+                      id={confirmId}
+                      type="checkbox"
+                      checked={isConfirmed}
+                      onChange={(e) => {
+                        const checked = e.target.checked;
+                        setConfirmedIds((prev) => {
+                          const next = new Set(prev);
+                          if (checked) next.add(acc.id);
+                          else next.delete(acc.id);
+                          return next;
+                        });
+                        clearFieldError(inputId);
+                      }}
+                      className="size-4 rounded border-input accent-primary"
+                    />
+                    <span>{t("confirmBalanceCheckbox")}</span>
+                  </label>
                   <span className="text-xs text-muted-foreground">
                     {gap === 0 ? (
                       t("noGap")
@@ -266,6 +437,12 @@ export function CatchUpFlow({
                     )}
                   </span>
                 </div>
+
+                {fieldErr ? (
+                  <p id={errorId} className="text-xs text-destructive">
+                    {fieldErr}
+                  </p>
+                ) : null}
               </div>
             );
           })}
@@ -292,137 +469,168 @@ export function CatchUpFlow({
         </CardHeader>
         {namedSpends.length > 0 ? (
           <CardContent className="space-y-4">
-            {namedSpends.map((spend, idx) => (
-              <div
-                key={spend.key}
-                className="space-y-3 rounded-xl border border-border bg-muted/20 p-4"
-              >
-                <div className="grid gap-3 sm:grid-cols-3">
-                  <div className="space-y-1.5">
-                    <label
-                      htmlFor={`${idPrefix}-sp-acc-${idx}`}
-                      className="block text-xs font-medium"
-                    >
-                      {t("spendAccountLabel")}
-                    </label>
-                    <select
-                      id={`${idPrefix}-sp-acc-${idx}`}
-                      value={spend.accountId}
-                      onChange={(e) =>
-                        setNamedSpends((prev) =>
-                          prev.map((item) =>
-                            item.key === spend.key
-                              ? { ...item, accountId: e.target.value }
-                              : item,
-                          ),
-                        )
-                      }
-                      className="flex min-h-11 w-full rounded-lg border border-input bg-background px-3 py-2 text-base text-foreground"
-                    >
-                      {accounts.map((acc) => (
-                        <option key={acc.id} value={acc.id}>
-                          {acc.name} ({acc.currency})
-                        </option>
-                      ))}
-                    </select>
+            {namedSpends.map((spend, idx) => {
+              const accSelectId = `${idPrefix}-sp-acc-${idx}`;
+              const accSelectErrId = `${accSelectId}-err`;
+              const amtId = `${idPrefix}-sp-amt-${idx}`;
+              const amtErrId = `${amtId}-err`;
+              const accSelectErr = fieldErrors[accSelectId];
+              const amtErr = fieldErrors[amtId];
+
+              return (
+                <div
+                  key={spend.key}
+                  className="space-y-3 rounded-xl border border-border bg-muted/20 p-4"
+                >
+                  <div className="grid gap-3 sm:grid-cols-3">
+                    <div className="space-y-1.5">
+                      <label
+                        htmlFor={accSelectId}
+                        className="block text-xs font-medium"
+                      >
+                        {t("spendAccountLabel")}
+                      </label>
+                      <select
+                        id={accSelectId}
+                        value={spend.accountId}
+                        aria-invalid={accSelectErr ? "true" : "false"}
+                        aria-describedby={
+                          accSelectErr ? accSelectErrId : undefined
+                        }
+                        onChange={(e) => {
+                          setNamedSpends((prev) =>
+                            prev.map((item) =>
+                              item.key === spend.key
+                                ? { ...item, accountId: e.target.value }
+                                : item,
+                            ),
+                          );
+                          clearFieldError(accSelectId);
+                          clearFieldError(amtId);
+                        }}
+                        className="flex min-h-11 w-full rounded-lg border border-input bg-background px-3 py-2 text-base text-foreground"
+                      >
+                        {accounts.map((acc) => (
+                          <option key={acc.id} value={acc.id}>
+                            {acc.name} ({acc.currency})
+                          </option>
+                        ))}
+                      </select>
+                      {accSelectErr ? (
+                        <p
+                          id={accSelectErrId}
+                          className="text-xs text-destructive"
+                        >
+                          {accSelectErr}
+                        </p>
+                      ) : null}
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <label
+                        htmlFor={amtId}
+                        className="block text-xs font-medium"
+                      >
+                        {t("spendAmountLabel")}
+                      </label>
+                      <AmountInput
+                        id={amtId}
+                        value={spend.amountInput}
+                        aria-invalid={amtErr ? "true" : "false"}
+                        aria-describedby={amtErr ? amtErrId : undefined}
+                        onChange={(e) => {
+                          setNamedSpends((prev) =>
+                            prev.map((item) =>
+                              item.key === spend.key
+                                ? { ...item, amountInput: e.target.value }
+                                : item,
+                            ),
+                          );
+                          clearFieldError(amtId);
+                        }}
+                        placeholder="0.00"
+                        className="min-h-11 text-base"
+                      />
+                      {amtErr ? (
+                        <p id={amtErrId} className="text-xs text-destructive">
+                          {amtErr}
+                        </p>
+                      ) : null}
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <label
+                        htmlFor={`${idPrefix}-sp-cat-${idx}`}
+                        className="block text-xs font-medium"
+                      >
+                        {t("spendCategoryLabel")}
+                      </label>
+                      <select
+                        id={`${idPrefix}-sp-cat-${idx}`}
+                        value={spend.categoryId}
+                        onChange={(e) =>
+                          setNamedSpends((prev) =>
+                            prev.map((item) =>
+                              item.key === spend.key
+                                ? { ...item, categoryId: e.target.value }
+                                : item,
+                            ),
+                          )
+                        }
+                        className="flex min-h-11 w-full rounded-lg border border-input bg-background px-3 py-2 text-base text-foreground"
+                      >
+                        {expenseCategories.map((cat) => (
+                          <option key={cat.id} value={cat.id}>
+                            {cat.name}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
                   </div>
 
-                  <div className="space-y-1.5">
-                    <label
-                      htmlFor={`${idPrefix}-sp-amt-${idx}`}
-                      className="block text-xs font-medium"
-                    >
-                      {t("spendAmountLabel")}
-                    </label>
-                    <AmountInput
-                      id={`${idPrefix}-sp-amt-${idx}`}
-                      value={spend.amountInput}
-                      onChange={(e) =>
+                  <div className="flex items-end gap-3">
+                    <div className="flex-1 space-y-1.5">
+                      <label
+                        htmlFor={`${idPrefix}-sp-note-${idx}`}
+                        className="block text-xs font-medium"
+                      >
+                        {t("spendNoteLabel")}
+                      </label>
+                      <Input
+                        id={`${idPrefix}-sp-note-${idx}`}
+                        type="text"
+                        maxLength={300}
+                        value={spend.note}
+                        onChange={(e) =>
+                          setNamedSpends((prev) =>
+                            prev.map((item) =>
+                              item.key === spend.key
+                                ? { ...item, note: e.target.value }
+                                : item,
+                            ),
+                          )
+                        }
+                        placeholder={t("spendNotePlaceholder")}
+                        className="min-h-11 text-base"
+                      />
+                    </div>
+                    <Button
+                      type="button"
+                      size="icon"
+                      variant="ghost"
+                      aria-label={t("removeSpend")}
+                      onClick={() =>
                         setNamedSpends((prev) =>
-                          prev.map((item) =>
-                            item.key === spend.key
-                              ? { ...item, amountInput: e.target.value }
-                              : item,
-                          ),
+                          prev.filter((item) => item.key !== spend.key),
                         )
                       }
-                      placeholder="0.00"
-                      className="min-h-11 text-base"
-                    />
-                  </div>
-
-                  <div className="space-y-1.5">
-                    <label
-                      htmlFor={`${idPrefix}-sp-cat-${idx}`}
-                      className="block text-xs font-medium"
                     >
-                      {t("spendCategoryLabel")}
-                    </label>
-                    <select
-                      id={`${idPrefix}-sp-cat-${idx}`}
-                      value={spend.categoryId}
-                      onChange={(e) =>
-                        setNamedSpends((prev) =>
-                          prev.map((item) =>
-                            item.key === spend.key
-                              ? { ...item, categoryId: e.target.value }
-                              : item,
-                          ),
-                        )
-                      }
-                      className="flex min-h-11 w-full rounded-lg border border-input bg-background px-3 py-2 text-base text-foreground"
-                    >
-                      {expenseCategories.map((cat) => (
-                        <option key={cat.id} value={cat.id}>
-                          {cat.name}
-                        </option>
-                      ))}
-                    </select>
+                      <Trash2 className="size-4" aria-hidden="true" />
+                    </Button>
                   </div>
                 </div>
-
-                <div className="flex items-end gap-3">
-                  <div className="flex-1 space-y-1.5">
-                    <label
-                      htmlFor={`${idPrefix}-sp-note-${idx}`}
-                      className="block text-xs font-medium"
-                    >
-                      {t("spendNoteLabel")}
-                    </label>
-                    <Input
-                      id={`${idPrefix}-sp-note-${idx}`}
-                      type="text"
-                      maxLength={300}
-                      value={spend.note}
-                      onChange={(e) =>
-                        setNamedSpends((prev) =>
-                          prev.map((item) =>
-                            item.key === spend.key
-                              ? { ...item, note: e.target.value }
-                              : item,
-                          ),
-                        )
-                      }
-                      placeholder={t("spendNotePlaceholder")}
-                      className="min-h-11 text-base"
-                    />
-                  </div>
-                  <Button
-                    type="button"
-                    size="icon"
-                    variant="ghost"
-                    aria-label={t("removeSpend")}
-                    onClick={() =>
-                      setNamedSpends((prev) =>
-                        prev.filter((item) => item.key !== spend.key),
-                      )
-                    }
-                  >
-                    <Trash2 className="size-4" aria-hidden="true" />
-                  </Button>
-                </div>
-              </div>
-            ))}
+              );
+            })}
           </CardContent>
         ) : null}
       </Card>
@@ -434,7 +642,12 @@ export function CatchUpFlow({
       ) : null}
 
       <div className="flex justify-end">
-        <Button type="submit" size="lg" disabled={submitting} className="min-h-12 px-8">
+        <Button
+          type="submit"
+          size="lg"
+          disabled={submitting}
+          className="min-h-12 px-8"
+        >
           {submitting ? t("submitting") : t("submitButton")}
         </Button>
       </div>

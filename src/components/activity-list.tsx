@@ -532,9 +532,9 @@ function EditTransactionForm({
       if (nextAccId === editDestAccountId) {
         const nextDest = accounts.find((a) => a.id !== nextAccId) ?? null;
         setEditDestAccountId(nextDest?.id ?? "");
-        paired.resetForCounterAccount(nextDest);
+        paired.resetForCounterAccount(nextDest, nextAcc);
       } else {
-        paired.resetForCounterAccount(editDestAccount);
+        paired.resetForCounterAccount(editDestAccount, nextAcc);
       }
     } else if (editing.type !== "adjustment") {
       // F10: Switching account resets account-currency amount and recomputes from baseCurrency.
@@ -627,6 +627,17 @@ function EditTransactionForm({
       });
 
       if (!res.ok) {
+        const data = (await res.json().catch(() => null)) as {
+          code?: string;
+        } | null;
+        if (data?.code === "ARCHIVED_CREDIT_OWES_MONEY") {
+          setEditError(t("errorArchivedCreditOwes"));
+          return;
+        }
+        if (data?.code === "ACCOUNT_ARCHIVED") {
+          setEditError(t("errorAccountArchived"));
+          return;
+        }
         setEditError(tCommon("errorGeneric"));
         return;
       }
@@ -649,6 +660,17 @@ function EditTransactionForm({
         method: "DELETE",
       });
       if (!res.ok) {
+        const data = (await res.json().catch(() => null)) as {
+          code?: string;
+        } | null;
+        if (data?.code === "SALARY_TRANSACTION_LOCKED") {
+          setEditError(t("errorDeleteSalaryTx"));
+          return;
+        }
+        if (data?.code === "ARCHIVED_CREDIT_OWES_MONEY") {
+          setEditError(t("errorArchivedCreditOwes"));
+          return;
+        }
         setEditError(tCommon("errorGeneric"));
         return;
       }

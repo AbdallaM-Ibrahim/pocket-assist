@@ -163,10 +163,11 @@ function computeSqlBalanceMinor(
  */
 export async function listAccountOptions(
   userId: string,
-  options?: { includeArchived?: boolean },
+  options?: { includeArchived?: boolean; conn?: DbOrTx },
 ): Promise<AccountOption[]> {
   const includeArchived = options?.includeArchived ?? false;
-  return db
+  const conn = options?.conn ?? db;
+  return conn
     .select({
       id: financialAccount.id,
       name: financialAccount.name,
@@ -195,6 +196,8 @@ export async function listAccountsWithBalances(
     includeArchived?: boolean;
     timeZone?: string | null;
     activeCurrencies?: readonly string[];
+    conn?: DbOrTx;
+    cacheOnlyRates?: boolean;
   },
 ): Promise<{
   accounts: AccountWithComputed[];
@@ -202,11 +205,13 @@ export async function listAccountsWithBalances(
   missingRateCurrencies: string[];
 }> {
   const includeArchived = options?.includeArchived ?? false;
+  const conn = options?.conn ?? db;
+  const cacheOnlyRates = options?.cacheOnlyRates ?? false;
   const activeCurrencySet = options?.activeCurrencies
     ? new Set(options.activeCurrencies)
     : null;
 
-  const accountRows = await db
+  const accountRows = await conn
     .select()
     .from(financialAccount)
     .where(
@@ -242,9 +247,10 @@ export async function listAccountsWithBalances(
     getAccountDeltasSql(
       userId,
       accountRows.map((a) => a.id),
+      conn,
     ),
     creditAccountIds.length > 0
-      ? db
+      ? conn
           .select({
             id: transaction.id,
             accountId: transaction.accountId,
@@ -267,7 +273,10 @@ export async function listAccountsWithBalances(
             ),
           )
       : Promise.resolve([]),
-    getRatesToHome(homeCurrency, currenciesNeedingDailyRate),
+    getRatesToHome(homeCurrency, currenciesNeedingDailyRate, {
+      conn,
+      cacheOnly: cacheOnlyRates,
+    }),
   ]);
 
   const todayIso = getTodayInTimeZone(options?.timeZone);

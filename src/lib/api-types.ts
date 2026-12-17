@@ -144,6 +144,9 @@ export interface ApiPeriod {
   setAsidesMinor: number;
   savingMinor: number;
   sweptMinor: number;
+  safeToSpendAfterMinor: number;
+  sweepSkippedIncomplete: boolean;
+  missingRatePairs: string[];
 }
 
 export interface ApiPaydayPlan {
@@ -155,6 +158,8 @@ export interface ApiPaydayPlan {
   savingMinor: number;
   sweptMinor: number;
   safeToSpendAfterMinor: number;
+  sweepSkippedIncomplete: boolean;
+  missingRatePairs: string[];
 }
 
 export interface ApiPlanSummary {
@@ -165,8 +170,10 @@ export interface ApiPlanSummary {
   needsCatchUp: boolean;
   daysSinceLastActivity: number | null;
   safeToSpendMinor: number;
-  perDayMinor: number;
-  daysUntilSalary: number;
+  perDayMinor: number | null;
+  daysUntilSalary: number | null;
+  incomplete: boolean;
+  missingRatePairs: string[];
   breakdown: SafeToSpendBreakdown;
   nextSalary: {
     id: string;
@@ -181,10 +188,18 @@ export interface ApiPlanSummary {
   overspendGoalDays: number | null;
   pot: {
     balanceMinor: number;
+    investedTotalMinor: number;
     averageMonthlyGrowthMinor: number;
     entries: ApiPotEntry[];
   };
   goal: GoalProjection | null;
   currentPeriod: ApiPeriod | null;
   missingRateCurrencies: string[];
+}
+
+export interface ApiTransactionPreview {
+  currentSafeToSpendMinor: number;
+  safeToSpendAfterMinor: number;
+  incomplete: boolean;
+  missingRatePairs: string[];
 }

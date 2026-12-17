@@ -3,12 +3,11 @@ import {
   defaultIncludeInSpendable,
   type AccountType,
   type CreditBillingMode,
+  type TransactionType,
 } from "@/domain/accounts";
 import {
   addCalendarDays,
-  daysInMonth,
   diffCalendarDays,
-  formatYmd,
   getTodayInTimeZone,
   isBoundedIsoDate,
   toLocalIsoDateInTimeZone,
@@ -20,8 +19,9 @@ import {
   resolveEffectiveRate,
   type RateQuote,
 } from "@/domain/exchange";
-import { toSafeInteger } from "@/domain/money";
+import { MAX_AMOUNT_MINOR, toSafeInteger } from "@/domain/money";
 import {
+  assembleSafeToSpendInputs,
   computeCatchUpAdjustments,
   computeLateSalaryState,
   computeOverspendGoalDays,
@@ -29,13 +29,23 @@ import {
   computePotAndGoalMetrics,
   computeSafeToSpend,
   computeUsualDailySpend,
+  validateCatchUpNamedSpends,
   type GoalProjection,
   type LateSalaryState,
+  type PlanAccountInput,
+  type PlanRecurringInput,
   type SafeToSpendBreakdown,
 } from "@/domain/plan";
 import {
+  computeFirstDueDateForDay,
+  type SubscriptionBurnTotals,
+  type UpcomingItem,
+} from "@/domain/recurring";
+import {
   getAccountDeltasSql,
+  getUserCurrenciesNeedingDailyRates,
   listAccountsWithBalances,
+  type AccountOption,
   type AccountWithComputed,
 } from "./accounts";
 import { listCategories } from "./categories";
@@ -50,6 +60,7 @@ import {
   recurringItem,
   transaction,
   userSettings,
+  type CategoryRow,
   type FinancialAccountRow,
   type GoalRow,
   type PeriodRow,
@@ -57,14 +68,16 @@ import {
   type RecurringItemRow,
   type UserSettingsRow,
 } from "./db/schema";
-import { getRatesToHome } from "./rates";
+import { getDailyRate, getRatesToHome, type StoredRateInfo } from "./rates";
 import {
   listRecurringItems,
+  listUpcoming,
   type PaydayPlanSnapshot,
   type RecurringItemWithDetails,
   type SalaryPaydayExecutor,
 } from "./recurring";
 import {
+  validateAndResolveTransactionValuesTx,
   verifyAccountsBalanceSafeTx,
   type TransactionWithDetails,
 } from "./transactions";
@@ -78,8 +91,10 @@ export interface PlanSummary {
   needsCatchUp: boolean;
   daysSinceLastActivity: number | null;
   safeToSpendMinor: number;
-  perDayMinor: number;
-  daysUntilSalary: number;
+  perDayMinor: number | null;
+  daysUntilSalary: number | null;
+  incomplete: boolean;
+  missingRatePairs: string[];
   breakdown: SafeToSpendBreakdown;
   nextSalary: {
     id: string;
@@ -94,6 +109,7 @@ export interface PlanSummary {
   overspendGoalDays: number | null;
   pot: {
     balanceMinor: number;
+    investedTotalMinor: number;
     averageMonthlyGrowthMinor: number;
     entries: PotEntryRow[];
   };
@@ -102,108 +118,182 @@ export interface PlanSummary {
   missingRateCurrencies: string[];
 }
 
-function computePlanComponents(params: {
-  accounts: readonly AccountWithComputed[];
-  recurringItems: readonly RecurringItemWithDetails[];
-  todayIso: string;
-  nextSalaryDateOverride?: string | null;
-}): {
-  spendableCashMinor: number;
-  billsReservedMinor: number;
-  creditOwedMinor: number;
-  setAsidesMinor: number;
-  salaryItem: RecurringItemWithDetails | null;
-  missingRateCurrencies: string[];
-} {
-  const missing = new Set<string>();
+export interface PlanPageData {
+  settings: UserSettingsRow;
+  plan: PlanSummary;
+  upcomingItems: UpcomingItem[];
+  recurringItems: RecurringItemWithDetails[];
+  subscriptionBurn: SubscriptionBurnTotals;
+  accounts: AccountWithComputed[];
+  activeAccountOptions: AccountOption[];
+  categories: CategoryRow[];
+  rates: StoredRateInfo[];
+}
 
-  let spendableCash = BigInt(0);
-  let creditOwed = BigInt(0);
+export interface TransactionPreviewInput {
+  accountId: string;
+  type: Exclude<TransactionType, "adjustment">;
+  amountMinor: number;
+  occurredOn?: string;
+  destinationAccountId?: string | null;
+  destinationAmountMinor?: number | null;
+}
 
-  for (const acc of params.accounts) {
-    if (acc.archived) continue;
-    if (acc.type === "credit") {
-      if (acc.balanceHomeMinor === null) {
-        missing.add(acc.currency);
-      } else if (acc.balanceHomeMinor > 0) {
-        creditOwed += BigInt(acc.balanceHomeMinor);
-      }
-    } else if (acc.includeInSpendable) {
-      if (acc.balanceHomeMinor === null) {
-        missing.add(acc.currency);
-      } else {
-        spendableCash += BigInt(acc.balanceHomeMinor);
-      }
-    }
+export interface TransactionPreviewResult {
+  currentSafeToSpendMinor: number;
+  safeToSpendAfterMinor: number;
+  incomplete: boolean;
+  missingRatePairs: string[];
+}
+
+/**
+ * Prefetches daily exchange rates for a user's active foreign currencies
+ * BEFORE opening any read-only or write DB transaction (I6, N8).
+ */
+async function prefetchPlanRates(
+  userId: string,
+  settings: Pick<UserSettingsRow, "homeCurrency" | "activeCurrencies">,
+): Promise<void> {
+  const currenciesNeeded = await getUserCurrenciesNeedingDailyRates(
+    userId,
+    settings.homeCurrency,
+    settings.activeCurrencies,
+  );
+  if (currenciesNeeded.length > 0) {
+    await getRatesToHome(settings.homeCurrency, currenciesNeeded);
+  }
+}
+
+/**
+ * Hydrates a PeriodRow's `salaryAmountHomeMinor` from its linked salary
+ * transaction and receiving account (I1, N2), so editing the salary transaction
+ * is immediately reflected instead of reading a stale copy.
+ */
+async function hydratePeriodLiveSalaryTx(
+  conn: DbOrTx,
+  userId: string,
+  p: PeriodRow,
+  homeCurrency: string,
+  dailyQuotes: readonly RateQuote[],
+): Promise<PeriodRow> {
+  if (!p.salaryTransactionId) {
+    return p;
   }
 
-  const salaryItem =
-    params.recurringItems.find(
-      (r) => r.kind === "income" && r.active && r.startsPeriod,
-    ) ?? null;
+  const [salaryTx] = await conn
+    .select({
+      amountMinor: transaction.amountMinor,
+      currency: transaction.currency,
+      accountId: transaction.accountId,
+    })
+    .from(transaction)
+    .where(
+      and(
+        eq(transaction.userId, userId),
+        eq(transaction.id, p.salaryTransactionId),
+        isNull(transaction.deletedAt),
+      ),
+    )
+    .limit(1);
 
-  const effectiveSalaryDate =
-    params.nextSalaryDateOverride !== undefined
-      ? params.nextSalaryDateOverride
-      : (salaryItem?.nextDueDate ?? null);
+  if (!salaryTx) {
+    return p;
+  }
 
-  // Bills due before next expected salary (or overdue/today if salary is late, or within 30 days if no salary item).
-  const billsCutoffExclusive =
-    effectiveSalaryDate !== null
-      ? effectiveSalaryDate > params.todayIso
-        ? effectiveSalaryDate
-        : addCalendarDays(params.todayIso, 1)
-      : addCalendarDays(params.todayIso, 31);
+  const [acc] = await conn
+    .select({
+      currency: financialAccount.currency,
+      customRateToHome: financialAccount.customRateToHome,
+      includeInSpendable: financialAccount.includeInSpendable,
+    })
+    .from(financialAccount)
+    .where(
+      and(
+        eq(financialAccount.userId, userId),
+        eq(financialAccount.id, salaryTx.accountId),
+      ),
+    )
+    .limit(1);
 
-  let billsReserved = BigInt(0);
-  let setAsides = BigInt(0);
+  if (!acc) {
+    return p;
+  }
 
-  for (const item of params.recurringItems) {
-    if (!item.active) continue;
-    if (item.kind === "bill") {
-      if (item.nextDueDate < billsCutoffExclusive) {
-        if (item.accountType === "wallet") {
-          if (item.walletTopUpHomeMinor !== null) {
-            billsReserved += BigInt(Math.max(0, item.walletTopUpHomeMinor));
-          } else {
-            missing.add(item.currency);
-          }
-        } else if (item.homeAmountMinor !== null) {
-          billsReserved += BigInt(Math.max(0, item.homeAmountMinor));
-        } else {
-          missing.add(item.currency);
-        }
-      }
-    } else if (item.kind === "subscription" && item.subscriptionMetrics) {
-      if (item.subscriptionMetrics.setAsideHomeMinor !== null) {
-        setAsides += BigInt(
-          Math.max(0, item.subscriptionMetrics.setAsideHomeMinor),
-        );
-      } else {
-        missing.add(item.currency);
-      }
-    }
+  let liveSalaryHomeMinor: number;
+  if (!acc.includeInSpendable) {
+    liveSalaryHomeMinor = 0;
+  } else if (salaryTx.currency === homeCurrency) {
+    liveSalaryHomeMinor = salaryTx.amountMinor;
+  } else {
+    const rate = resolveCurrencyPairRate({
+      fromCurrency: salaryTx.currency,
+      toCurrency: homeCurrency,
+      homeCurrency,
+      fromAccount: acc,
+      dailyRates: dailyQuotes,
+    });
+    liveSalaryHomeMinor = rate
+      ? convertMinorUnitsRational(
+          salaryTx.amountMinor,
+          salaryTx.currency,
+          homeCurrency,
+          rate.rate,
+        )
+      : p.salaryAmountHomeMinor;
+  }
+
+  if (liveSalaryHomeMinor === p.salaryAmountHomeMinor) {
+    return p;
   }
 
   return {
-    spendableCashMinor: toSafeInteger(spendableCash, "Spendable cash"),
-    billsReservedMinor: toSafeInteger(billsReserved, "Bills reserved"),
-    creditOwedMinor: toSafeInteger(creditOwed, "Credit owed"),
-    setAsidesMinor: toSafeInteger(setAsides, "Subscription set-asides"),
-    salaryItem,
-    missingRateCurrencies: Array.from(missing),
+    ...p,
+    salaryAmountHomeMinor: liveSalaryHomeMinor,
+  };
+}
+
+function buildSnapshotFromPeriod(p: PeriodRow): PaydayPlanSnapshot {
+  return {
+    period: p,
+    salaryAmountHomeMinor: p.salaryAmountHomeMinor,
+    billsReservedMinor: p.billsReservedMinor,
+    creditOwedMinor: p.creditOwedMinor,
+    setAsidesMinor: p.setAsidesMinor,
+    savingMinor: p.savingMinor,
+    sweptMinor: p.sweptMinor,
+    safeToSpendAfterMinor: p.safeToSpendAfterMinor,
+    sweepSkippedIncomplete: p.sweepSkippedIncomplete,
+    missingRatePairs: p.missingRatePairs,
   };
 }
 
 /**
- * Returns the complete Plan + Home summary in a single server call.
+ * Core single-transaction plan snapshot reader (I6, N4, N5, N6, N7, N8, N9, N10).
+ * Reads ALL inputs from `conn` using cached exchange rates only (never hits the
+ * network or a second pool connection).
  */
-export async function getPlanSummary(userId: string): Promise<PlanSummary> {
-  const settings = await getOrCreateUserSettings(userId);
+async function computePlanSnapshotTx(
+  conn: DbOrTx,
+  userId: string,
+  settings: UserSettingsRow,
+  options?: {
+    nextSalaryDateOverride?: string | null;
+    includeUpcoming?: boolean;
+  },
+): Promise<{
+  summary: PlanSummary;
+  accounts: AccountWithComputed[];
+  recurringItems: RecurringItemWithDetails[];
+  subscriptionBurn: SubscriptionBurnTotals;
+  upcomingItems: UpcomingItem[];
+  rates: StoredRateInfo[];
+  dailyQuotes: RateQuote[];
+}> {
   const homeCurrency = settings.homeCurrency;
   const todayIso = getTodayInTimeZone(settings.timezone);
   const sixtyDaysAgoIso = addCalendarDays(todayIso, -59);
 
+  // N7: Include archived accounts so usual daily spend reads their type & custom rate.
   const [
     accountsResult,
     potEntries,
@@ -214,22 +304,24 @@ export async function getPlanSummary(userId: string): Promise<PlanSummary> {
     latestActivityRows,
   ] = await Promise.all([
     listAccountsWithBalances(userId, homeCurrency, {
-      includeArchived: false,
+      includeArchived: true,
       timeZone: settings.timezone,
       activeCurrencies: settings.activeCurrencies,
+      conn,
+      cacheOnlyRates: true,
     }),
-    db
+    conn
       .select()
       .from(potEntry)
       .where(eq(potEntry.userId, userId))
       .orderBy(desc(potEntry.occurredOn), desc(potEntry.createdAt)),
-    db
+    conn
       .select()
       .from(period)
       .where(eq(period.userId, userId))
       .orderBy(desc(period.startDate), desc(period.createdAt)),
-    db.select().from(goal).where(eq(goal.userId, userId)).limit(1),
-    db
+    conn.select().from(goal).where(eq(goal.userId, userId)).limit(1),
+    conn
       .select({
         accountId: transaction.accountId,
         type: transaction.type,
@@ -250,13 +342,13 @@ export async function getPlanSummary(userId: string): Promise<PlanSummary> {
           lte(transaction.occurredOn, todayIso),
         ),
       ),
-    db
+    conn
       .select({ occurredOn: transaction.occurredOn })
       .from(transaction)
       .where(and(eq(transaction.userId, userId), isNull(transaction.deletedAt)))
       .orderBy(asc(transaction.occurredOn))
       .limit(1),
-    db
+    conn
       .select({
         occurredOn: transaction.occurredOn,
         createdAt: transaction.createdAt,
@@ -267,65 +359,145 @@ export async function getPlanSummary(userId: string): Promise<PlanSummary> {
       .limit(1),
   ]);
 
-  const { items: recurringItems } = await listRecurringItems(
+  const { items: recurringItems, subscriptionBurn } = await listRecurringItems(
     userId,
     homeCurrency,
     {
       timeZone: settings.timezone,
       activeCurrencies: settings.activeCurrencies,
       preloadedAccounts: accountsResult.accounts,
+      conn,
+      cacheOnlyRates: true,
     },
   );
 
-  const components = computePlanComponents({
-    accounts: accountsResult.accounts,
-    recurringItems,
+  // Collect all cached daily rates needed for pure domain assembly + usual daily spend.
+  const foreignCurrencies = new Set<string>();
+  const directPairs = new Map<string, { base: string; quote: string }>();
+  const accountById = new Map(accountsResult.accounts.map((a) => [a.id, a]));
+
+  for (const acc of accountsResult.accounts) {
+    if (acc.currency !== homeCurrency) foreignCurrencies.add(acc.currency);
+  }
+  for (const item of recurringItems) {
+    if (item.currency !== homeCurrency) foreignCurrencies.add(item.currency);
+    const linked = item.defaultAccountId
+      ? (accountById.get(item.defaultAccountId) ?? null)
+      : null;
+    if (
+      linked &&
+      linked.currency !== item.currency &&
+      linked.currency !== homeCurrency &&
+      item.currency !== homeCurrency
+    ) {
+      directPairs.set(`${item.currency}->${linked.currency}`, {
+        base: item.currency,
+        quote: linked.currency,
+      });
+    }
+  }
+  for (const tx of recentSpendTxs) {
+    if (tx.currency !== homeCurrency) foreignCurrencies.add(tx.currency);
+  }
+
+  const [ratesToHomeMap, directPairResults] = await Promise.all([
+    getRatesToHome(homeCurrency, Array.from(foreignCurrencies), {
+      conn,
+      cacheOnly: true,
+    }),
+    Promise.all(
+      Array.from(directPairs.values()).map((pair) =>
+        getDailyRate(pair.base, pair.quote, { conn, cacheOnly: true }),
+      ),
+    ),
+  ]);
+
+  const dailyQuotes: RateQuote[] = [];
+  for (const r of ratesToHomeMap.values()) {
+    dailyQuotes.push({ base: r.base, quote: r.quote, rate: r.rate });
+  }
+  for (const info of directPairResults) {
+    if (info) {
+      dailyQuotes.push({ base: info.base, quote: info.quote, rate: info.rate });
+    }
+  }
+
+  // N10: Pure domain assembly of Safe-to-Spend inputs.
+  const planAccountInputs: PlanAccountInput[] = accountsResult.accounts.map(
+    (a) => ({
+      id: a.id,
+      type: a.type,
+      currency: a.currency,
+      archived: a.archived,
+      includeInSpendable: a.includeInSpendable,
+      balanceMinor: a.balanceMinor,
+      customRateToHome: a.customRateToHome,
+    }),
+  );
+
+  const planRecurringInputs: PlanRecurringInput[] = recurringItems.map((r) => ({
+    id: r.id,
+    kind: r.kind,
+    active: r.active,
+    startsPeriod: r.startsPeriod,
+    currency: r.currency,
+    expectedAmountMinor: r.expectedAmountMinor,
+    intervalUnit: r.intervalUnit,
+    intervalCount: r.intervalCount,
+    anchorDay: r.anchorDay,
+    nextDueDate: r.nextDueDate,
+    lastPaidDate: r.lastPaidDate,
+    createdOn: toLocalIsoDateInTimeZone(r.createdAt, settings.timezone),
+    defaultAccountId: r.defaultAccountId,
+  }));
+
+  const assembled = assembleSafeToSpendInputs({
+    homeCurrency,
     todayIso,
+    accounts: planAccountInputs,
+    recurringItems: planRecurringInputs,
+    dailyRates: dailyQuotes,
+    nextSalaryDateOverride: options?.nextSalaryDateOverride,
   });
+
+  const salaryItem = assembled.salaryItemId
+    ? (recurringItems.find((r) => r.id === assembled.salaryItemId) ?? null)
+    : null;
 
   const goalRow = goalRows[0] ?? null;
-  const { potBalanceMinor, averageMonthlyPotGrowthMinor, goalProjection } =
-    computePotAndGoalMetrics({
-      entries: potEntries.map((e) => ({
-        kind: e.kind,
-        amountMinor: e.amountMinor,
-      })),
-      periodCount: periodRows.length,
-      minimumMonthlySavingMinor: settings.minimumMonthlySavingMinor,
-      goal: goalRow
-        ? {
-            name: goalRow.name,
-            targetAmountMinor: goalRow.targetAmountMinor,
-            targetDate: goalRow.targetDate,
-          }
-        : null,
-      todayIso,
-    });
-
-  const safeResult = computeSafeToSpend({
-    spendableCashMinor: components.spendableCashMinor,
+  const {
     potBalanceMinor,
-    billsReservedMinor: components.billsReservedMinor,
-    creditOwedMinor: components.creditOwedMinor,
-    setAsidesMinor: components.setAsidesMinor,
+    investedTotalMinor,
+    averageMonthlyPotGrowthMinor,
+    goalProjection,
+  } = computePotAndGoalMetrics({
+    entries: potEntries.map((e) => ({
+      kind: e.kind,
+      amountMinor: e.amountMinor,
+    })),
+    periodCount: periodRows.length,
+    minimumMonthlySavingMinor: settings.minimumMonthlySavingMinor,
+    goal: goalRow
+      ? {
+          name: goalRow.name,
+          targetAmountMinor: goalRow.targetAmountMinor,
+          targetDate: goalRow.targetDate,
+        }
+      : null,
     todayIso,
-    nextSalaryDate: components.salaryItem?.nextDueDate ?? null,
   });
 
-  // Compute usual daily spend from expenses & Untracked adjustments over last 60 days.
-  const accountById = new Map(accountsResult.accounts.map((a) => [a.id, a]));
-  const foreignTxCurrencies = Array.from(
-    new Set(
-      recentSpendTxs
-        .map((t) => t.currency)
-        .filter((c) => c !== homeCurrency),
-    ),
-  );
-  const txRatesMap =
-    foreignTxCurrencies.length > 0
-      ? await getRatesToHome(homeCurrency, foreignTxCurrencies)
-      : new Map();
+  const safeResult = computeSafeToSpend({
+    spendableCashMinor: assembled.spendableCashMinor,
+    potBalanceMinor,
+    billsReservedMinor: assembled.billsReservedMinor,
+    creditOwedMinor: assembled.creditOwedMinor,
+    setAsidesMinor: assembled.setAsidesMinor,
+    todayIso,
+    nextSalaryDate: assembled.nextSalaryDate,
+  });
 
+  // N7: Compute usual daily spend using ALL accounts (including archived) for type & custom rate.
   const dailySpendSamples: { occurredOn: string; spendHomeMinor: number }[] =
     [];
   for (const tx of recentSpendTxs) {
@@ -335,7 +507,6 @@ export async function getPlanSummary(userId: string): Promise<PlanSummary> {
     if (tx.type === "expense") {
       spendInAccountMinor = tx.amountMinor;
     } else if (tx.type === "adjustment") {
-      // Non-credit: negative adjustment = untracked spend; credit: positive adjustment = untracked spend.
       spendInAccountMinor = isCredit ? tx.amountMinor : -tx.amountMinor;
     }
     if (spendInAccountMinor === 0) continue;
@@ -350,7 +521,7 @@ export async function getPlanSummary(userId: string): Promise<PlanSummary> {
           currency: tx.currency,
           homeCurrency,
           customRateToHome: acc?.customRateToHome ?? null,
-          dailyRate: txRatesMap.get(tx.currency) ?? null,
+          dailyRate: ratesToHomeMap.get(tx.currency) ?? null,
         });
       if (effectiveRate) {
         spendHomeMinor = convertMinorUnits(
@@ -376,7 +547,7 @@ export async function getPlanSummary(userId: string): Promise<PlanSummary> {
   });
 
   const lateSalary = computeLateSalaryState({
-    nextSalaryDate: components.salaryItem?.nextDueDate ?? null,
+    nextSalaryDate: assembled.nextSalaryDate,
     todayIso,
     safeToSpendMinor: safeResult.safeToSpendMinor,
     usualDailySpendMinor,
@@ -387,10 +558,12 @@ export async function getPlanSummary(userId: string): Promise<PlanSummary> {
     averageMonthlyPotGrowthMinor,
   );
 
-  // Catch-up nudge: offered when user has accounts and no entry or catch-up for 3+ days.
+  const activeAccounts = accountsResult.accounts.filter((a) => !a.archived);
+
+  // Catch-up nudge: offered when user has active accounts and no entry or catch-up for 3+ days.
   let daysSinceLastActivity: number | null = null;
   let needsCatchUp = false;
-  if (accountsResult.accounts.length > 0) {
+  if (activeAccounts.length > 0) {
     const latestTxDate = latestActivityRows[0]?.occurredOn ?? null;
     const lastCatchUpDate = settings.lastCatchUpAt
       ? toLocalIsoDateInTimeZone(settings.lastCatchUpAt, settings.timezone)
@@ -403,27 +576,53 @@ export async function getPlanSummary(userId: string): Promise<PlanSummary> {
         : (latestTxDate ?? lastCatchUpDate);
 
     if (latestDate) {
-      daysSinceLastActivity = Math.max(0, diffCalendarDays(latestDate, todayIso));
+      daysSinceLastActivity = Math.max(
+        0,
+        diffCalendarDays(latestDate, todayIso),
+      );
       needsCatchUp = daysSinceLastActivity >= 3;
     } else {
-      const oldestAcc = accountsResult.accounts[0];
+      const oldestAcc = activeAccounts[0];
       if (oldestAcc) {
         const createdIso = toLocalIsoDateInTimeZone(
           oldestAcc.createdAt,
           settings.timezone,
         );
-        daysSinceLastActivity = Math.max(0, diffCalendarDays(createdIso, todayIso));
+        daysSinceLastActivity = Math.max(
+          0,
+          diffCalendarDays(createdIso, todayIso),
+        );
         needsCatchUp = daysSinceLastActivity >= 3;
       }
     }
   }
 
-  const missingSet = new Set([
-    ...accountsResult.missingRateCurrencies,
-    ...components.missingRateCurrencies,
-  ]);
+  const currentPeriodRaw = periodRows[0] ?? null;
+  const currentPeriod = currentPeriodRaw
+    ? await hydratePeriodLiveSalaryTx(
+        conn,
+        userId,
+        currentPeriodRaw,
+        homeCurrency,
+        dailyQuotes,
+      )
+    : null;
 
-  return {
+  let upcomingItems: UpcomingItem[] = [];
+  if (options?.includeUpcoming) {
+    const upcomingRes = await listUpcoming(userId, homeCurrency, {
+      days: 30,
+      timeZone: settings.timezone,
+      activeCurrencies: settings.activeCurrencies,
+      preloadedAccounts: activeAccounts,
+      preloadedRecurring: recurringItems,
+      conn,
+      cacheOnlyRates: true,
+    });
+    upcomingItems = upcomingRes.items;
+  }
+
+  const summary: PlanSummary = {
     homeCurrency,
     todayIso,
     minimumMonthlySavingMinor: settings.minimumMonthlySavingMinor,
@@ -433,15 +632,17 @@ export async function getPlanSummary(userId: string): Promise<PlanSummary> {
     safeToSpendMinor: safeResult.safeToSpendMinor,
     perDayMinor: safeResult.perDayMinor,
     daysUntilSalary: safeResult.daysUntilSalary,
+    incomplete: assembled.incomplete,
+    missingRatePairs: assembled.missingRatePairs,
     breakdown: safeResult.breakdown,
-    nextSalary: components.salaryItem
+    nextSalary: salaryItem
       ? {
-          id: components.salaryItem.id,
-          name: components.salaryItem.name,
-          nextDueDate: components.salaryItem.nextDueDate,
-          amountMinor: components.salaryItem.expectedAmountMinor,
-          currency: components.salaryItem.currency,
-          expectedHomeMinor: components.salaryItem.homeAmountMinor,
+          id: salaryItem.id,
+          name: salaryItem.name,
+          nextDueDate: salaryItem.nextDueDate,
+          amountMinor: salaryItem.expectedAmountMinor,
+          currency: salaryItem.currency,
+          expectedHomeMinor: salaryItem.homeAmountMinor,
         }
       : null,
     lateSalary,
@@ -449,19 +650,221 @@ export async function getPlanSummary(userId: string): Promise<PlanSummary> {
     overspendGoalDays,
     pot: {
       balanceMinor: potBalanceMinor,
+      investedTotalMinor,
       averageMonthlyGrowthMinor: averageMonthlyPotGrowthMinor,
       entries: potEntries,
     },
     goal: goalProjection,
-    currentPeriod: periodRows[0] ?? null,
-    missingRateCurrencies: Array.from(missingSet),
+    currentPeriod,
+    missingRateCurrencies: assembled.missingRateCurrencies,
+  };
+
+  return {
+    summary,
+    accounts: accountsResult.accounts,
+    recurringItems,
+    subscriptionBurn,
+    upcomingItems,
+    rates: Array.from(ratesToHomeMap.values()),
+    dailyQuotes,
   };
 }
 
 /**
+ * Returns the complete Plan + Home summary inside one REPEATABLE READ read-only
+ * transaction (N8).
+ */
+export async function getPlanSummary(userId: string): Promise<PlanSummary> {
+  const settings = await getOrCreateUserSettings(userId);
+  await prefetchPlanRates(userId, settings);
+
+  return db.transaction(
+    async (tx) => {
+      const { summary } = await computePlanSnapshotTx(tx, userId, settings);
+      return summary;
+    },
+    { isolationLevel: "repeatable read", accessMode: "read only" },
+  );
+}
+
+/**
+ * Shared single-request loader for Home and Plan pages (N8): loads accounts,
+ * recurring items, upcoming items, categories, and plan summary in ONE
+ * REPEATABLE READ read-only transaction.
+ */
+export async function getPlanPageData(userId: string): Promise<PlanPageData> {
+  const settings = await getOrCreateUserSettings(userId);
+  await prefetchPlanRates(userId, settings);
+  // Ensure default categories exist outside read-only tx.
+  const categories = await listCategories(userId);
+
+  return db.transaction(
+    async (tx) => {
+      const snapshot = await computePlanSnapshotTx(tx, userId, settings, {
+        includeUpcoming: true,
+      });
+
+      const activeAccountOptions: AccountOption[] = snapshot.accounts
+        .filter((a) => !a.archived)
+        .map((a) => ({
+          id: a.id,
+          name: a.name,
+          type: a.type,
+          currency: a.currency,
+          archived: a.archived,
+          customRateToHome: a.customRateToHome,
+          includeInSpendable: a.includeInSpendable,
+        }));
+
+      return {
+        settings,
+        plan: snapshot.summary,
+        upcomingItems: snapshot.upcomingItems,
+        recurringItems: snapshot.recurringItems,
+        subscriptionBurn: snapshot.subscriptionBurn,
+        accounts: snapshot.accounts,
+        activeAccountOptions,
+        categories,
+        rates: snapshot.rates,
+      };
+    },
+    { isolationLevel: "repeatable read", accessMode: "read only" },
+  );
+}
+
+class DryRunRollback extends Error {
+  readonly result: TransactionPreviewResult;
+  constructor(result: TransactionPreviewResult) {
+    super("DryRunRollback");
+    this.name = "DryRunRollback";
+    this.result = result;
+  }
+}
+
+class DryRunValidationRollback extends Error {
+  readonly status: number;
+  readonly code?: string;
+  constructor(status: number, message: string, code?: string) {
+    super(message);
+    this.name = "DryRunValidationRollback";
+    this.status = status;
+    this.code = code;
+  }
+}
+
+/**
+ * N3: Dry-run preview of a proposed transaction (expense, income, or transfer).
+ * Applies the entry inside a DB transaction, computes the plan summary with the
+ * normal function, and ALWAYS rolls back so nothing can ever persist.
+ */
+export async function previewTransactionImpact(
+  userId: string,
+  input: TransactionPreviewInput,
+): Promise<
+  | { ok: true; preview: TransactionPreviewResult }
+  | { ok: false; status: number; code?: string; error: string }
+> {
+  const settings = await getOrCreateUserSettings(userId);
+  await prefetchPlanRates(userId, settings);
+
+  try {
+    await db.transaction(async (tx) => {
+      const before = await computePlanSnapshotTx(tx, userId, settings);
+
+      const occurredOn =
+        input.occurredOn ?? getTodayInTimeZone(settings.timezone);
+      const resolved = await validateAndResolveTransactionValuesTx(
+        tx,
+        userId,
+        settings,
+        {
+          accountId: input.accountId,
+          type: input.type,
+          amountMinor: input.amountMinor,
+          categoryId: null,
+          occurredOn,
+          occurredAt: new Date(),
+          note: null,
+          destinationAccountId: input.destinationAccountId ?? null,
+          destinationAmountMinor: input.destinationAmountMinor ?? null,
+          originalAmountMinor: null,
+          originalCurrency: null,
+        },
+        [],
+        { isNew: true },
+      );
+
+      if (!resolved.ok) {
+        throw new DryRunValidationRollback(
+          resolved.status,
+          resolved.error,
+          resolved.code,
+        );
+      }
+
+      await tx.insert(transaction).values({
+        id: crypto.randomUUID(),
+        userId,
+        ...resolved.values,
+      });
+
+      await verifyAccountsBalanceSafeTx(
+        tx,
+        userId,
+        settings.homeCurrency,
+        resolved.lockedAccounts,
+      );
+
+      const after = await computePlanSnapshotTx(tx, userId, settings);
+
+      throw new DryRunRollback({
+        currentSafeToSpendMinor: before.summary.safeToSpendMinor,
+        safeToSpendAfterMinor: after.summary.safeToSpendMinor,
+        incomplete: after.summary.incomplete,
+        missingRatePairs: after.summary.missingRatePairs,
+      });
+    });
+
+    // Structurally unreachable because the transaction always throws DryRunRollback.
+    return {
+      ok: false,
+      status: 500,
+      error: "Preview failed to roll back",
+    };
+  } catch (err) {
+    if (err instanceof DryRunRollback) {
+      return { ok: true, preview: err.result };
+    }
+    if (err instanceof DryRunValidationRollback) {
+      return {
+        ok: false,
+        status: err.status,
+        code: err.code,
+        error: err.message,
+      };
+    }
+    if (err instanceof Error && err.name === "BalanceOverflowRollback") {
+      return {
+        ok: false,
+        status: 400,
+        code: "BALANCE_OVERFLOW",
+        error: err.message,
+      };
+    }
+    throw err;
+  }
+}
+
+/**
  * Executes payday sweep + floor + new period creation inside the same DB
- * transaction as confirming the salary recurring item (called BEFORE inserting
- * the salary transaction so pre-salary safe-to-spend is exact).
+ * transaction as confirming the salary recurring item (I2, I6, N2, N4, N9):
+ * 1. Rejects if `occurredOn` is before the current period's startDate (409).
+ * 2. Computes pre-salary plan summary using ONLY `tx` and cached rates.
+ * 3. Computes sweep + floor (skips sweep if incomplete rates, caps sweep at MAX_AMOUNT_MINOR).
+ * 4. Inserts salary tx + advances recurring item.
+ * 5. Inserts period + pot entries (`sweep`, `floor`).
+ * 6. Computes post-salary plan summary with the EXACT same function Home uses,
+ *    persists the snapshot on `period`, and returns it.
  */
 export const executeSalaryPaydayTx: SalaryPaydayExecutor = async (params) => {
   const {
@@ -474,174 +877,90 @@ export const executeSalaryPaydayTx: SalaryPaydayExecutor = async (params) => {
     salaryTransactionId,
     salaryAccountCurrency,
     salaryAccountCustomRate,
+    salaryAccountIncludeInSpendable,
     salaryAmountAccountMinor,
     occurredOn,
-    nextSalaryDueDateAfterAdvance,
+    insertSalaryTxAndAdvance,
   } = params;
 
-  const todayIso = getTodayInTimeZone(timeZone);
+  // N9: A new period may not start before the current period's start date.
+  const [latestPeriod] = await tx
+    .select({ id: period.id, startDate: period.startDate })
+    .from(period)
+    .where(eq(period.userId, userId))
+    .orderBy(desc(period.startDate), desc(period.createdAt))
+    .limit(1);
 
-  // Load current accounts, deltas, pot entries, existing periods, and recurring items inside tx.
-  const [accountRows, deltasMap, potRows, existingPeriods] = await Promise.all([
-    tx
-      .select()
-      .from(financialAccount)
-      .where(
-        and(
-          eq(financialAccount.userId, userId),
-          eq(financialAccount.archived, false),
-        ),
-      ),
-    getAccountDeltasSql(userId, undefined, tx),
-    tx
-      .select({ amountMinor: potEntry.amountMinor })
-      .from(potEntry)
-      .where(eq(potEntry.userId, userId)),
-    tx
-      .select({ id: period.id })
-      .from(period)
-      .where(eq(period.userId, userId))
-      .limit(1),
-  ]);
-
-  const foreignCurrencies = Array.from(
-    new Set([
-      ...accountRows
-        .filter((a) => a.currency !== homeCurrency && !a.customRateToHome)
-        .map((a) => a.currency),
-      ...(salaryAccountCurrency !== homeCurrency && !salaryAccountCustomRate
-        ? [salaryAccountCurrency]
-        : []),
-    ]),
-  );
-  const ratesMap = await getRatesToHome(homeCurrency, foreignCurrencies);
-  const dailyQuotes: RateQuote[] = Array.from(ratesMap.values()).map((r) => ({
-    base: r.base,
-    quote: r.quote,
-    rate: r.rate,
-  }));
-
-  // Compute pre-salary accounts with balances
-  const computedAccounts: AccountWithComputed[] = accountRows.map((acc) => {
-    const delta = deltasMap.get(acc.id);
-    const txDelta = delta
-      ? acc.type === "credit"
-        ? delta.credit
-        : delta.nonCredit
-      : BigInt(0);
-    const balanceMinor = toSafeInteger(
-      BigInt(acc.openingBalanceMinor) + txDelta,
-      "Account balance",
-    );
-    const effectiveRate = resolveEffectiveRate({
-      currency: acc.currency,
-      homeCurrency,
-      customRateToHome: acc.customRateToHome,
-      dailyRate: !acc.customRateToHome
-        ? (ratesMap.get(acc.currency) ?? null)
-        : null,
-    });
-    const balanceHomeMinor = effectiveRate
-      ? convertMinorUnits(
-          balanceMinor,
-          acc.currency,
-          homeCurrency,
-          effectiveRate.rate,
-        )
-      : null;
+  if (latestPeriod && occurredOn < latestPeriod.startDate) {
     return {
-      ...acc,
-      balanceMinor,
-      balanceHomeMinor,
-      effectiveRate,
-      creditSummary: null,
+      ok: false as const,
+      status: 409,
+      code: "PERIOD_START_BEFORE_CURRENT",
+      error: "A new period cannot start before the current period's start date",
     };
-  });
+  }
 
-  const { items: recurringItems } = await listRecurringItems(
+  const [settingsRow] = await tx
+    .select()
+    .from(userSettings)
+    .where(eq(userSettings.userId, userId))
+    .limit(1);
+
+  const effectiveSettings: UserSettingsRow = settingsRow ?? {
     userId,
     homeCurrency,
-    {
-      timeZone,
-      activeCurrencies,
-      preloadedAccounts: computedAccounts,
-    },
-  );
+    activeCurrencies: [...activeCurrencies],
+    locale: "en",
+    timezone: timeZone,
+    hideAmounts: false,
+    minimumMonthlySavingMinor,
+    lastCatchUpAt: null,
+    onboardingCompletedAt: null,
+    createdAt: new Date(),
+    updatedAt: new Date(),
+  };
 
-  // Pre-salary safe-to-spend (before inserting salary)
-  const preComponents = computePlanComponents({
-    accounts: computedAccounts,
-    recurringItems,
-    todayIso,
-  });
-
-  let currentPotSum = BigInt(0);
-  for (const p of potRows) {
-    currentPotSum += BigInt(p.amountMinor);
-  }
-  const currentPotBalanceMinor = toSafeInteger(currentPotSum, "Pot balance");
-
-  const preSafe = computeSafeToSpend({
-    spendableCashMinor: preComponents.spendableCashMinor,
-    potBalanceMinor: currentPotBalanceMinor,
-    billsReservedMinor: preComponents.billsReservedMinor,
-    creditOwedMinor: preComponents.creditOwedMinor,
-    setAsidesMinor: preComponents.setAsidesMinor,
-    todayIso,
-    nextSalaryDate: preComponents.salaryItem?.nextDueDate ?? null,
-  });
+  // Pre-salary plan summary using the exact same function Home uses (on `tx`, cache-only rates).
+  const preSnapshot = await computePlanSnapshotTx(tx, userId, effectiveSettings);
+  const sweepSkippedIncomplete = preSnapshot.summary.incomplete;
 
   const { sweepMinor, floorMinor, newPotBalanceMinor } =
     computePaydaySweepAndFloor({
-      isFirstPeriod: existingPeriods.length === 0,
-      preSalarySafeToSpendMinor: preSafe.safeToSpendMinor,
-      currentPotBalanceMinor,
+      isFirstPeriod: !latestPeriod,
+      preSalarySafeToSpendMinor: preSnapshot.summary.safeToSpendMinor,
+      currentPotBalanceMinor: preSnapshot.summary.pot.balanceMinor,
       minimumMonthlySavingMinor,
+      skipSweep: sweepSkippedIncomplete,
     });
 
-  // Convert actual salary received to home currency
-  let salaryAmountHomeMinor = salaryAmountAccountMinor;
-  if (salaryAccountCurrency !== homeCurrency) {
-    const salaryRate = resolveCurrencyPairRate({
-      fromCurrency: salaryAccountCurrency,
-      toCurrency: homeCurrency,
-      homeCurrency,
-      fromAccount: {
-        currency: salaryAccountCurrency,
-        customRateToHome: salaryAccountCustomRate,
-      },
-      dailyRates: dailyQuotes,
-    });
-    if (salaryRate) {
-      salaryAmountHomeMinor = convertMinorUnitsRational(
-        salaryAmountAccountMinor,
-        salaryAccountCurrency,
-        homeCurrency,
-        salaryRate.rate,
-      );
-    }
+  if (newPotBalanceMinor < 0) {
+    return {
+      ok: false as const,
+      status: 409,
+      code: "INSUFFICIENT_POT_BALANCE",
+      error: "Savings pot balance cannot go below zero",
+    };
   }
 
-  // Bills reserved for the NEW period (due before the next salary date after advance)
-  const newPeriodComponents = computePlanComponents({
-    accounts: computedAccounts,
-    recurringItems,
-    todayIso,
-    nextSalaryDateOverride: nextSalaryDueDateAfterAdvance,
-  });
+  // Insert salary transaction & advance recurring item nextDueDate.
+  const updatedItem = await insertSalaryTxAndAdvance();
 
+  // Create period row (snapshot fields populated after post-salary summary).
   const [createdPeriod] = await tx
     .insert(period)
     .values({
       userId,
       startDate: occurredOn,
       salaryTransactionId,
-      salaryAmountHomeMinor,
-      billsReservedMinor: newPeriodComponents.billsReservedMinor,
-      creditOwedMinor: newPeriodComponents.creditOwedMinor,
-      setAsidesMinor: newPeriodComponents.setAsidesMinor,
+      salaryAmountHomeMinor: 0,
+      billsReservedMinor: 0,
+      creditOwedMinor: 0,
+      setAsidesMinor: 0,
       savingMinor: floorMinor,
       sweptMinor: sweepMinor,
+      safeToSpendAfterMinor: 0,
+      sweepSkippedIncomplete,
+      missingRatePairs: [],
     })
     .returning();
 
@@ -666,29 +985,67 @@ export const executeSalaryPaydayTx: SalaryPaydayExecutor = async (params) => {
     note: null,
   });
 
-  const spendableAfterSalary = toSafeInteger(
-    BigInt(preComponents.spendableCashMinor) + BigInt(salaryAmountHomeMinor),
-    "Spendable after salary",
+  // N2: After all payday writes, compute the plan summary inside the SAME transaction
+  // with the SAME function Home uses.
+  const postSnapshot = await computePlanSnapshotTx(
+    tx,
+    userId,
+    effectiveSettings,
   );
-  const safeAfter = computeSafeToSpend({
-    spendableCashMinor: spendableAfterSalary,
-    potBalanceMinor: newPotBalanceMinor,
-    billsReservedMinor: newPeriodComponents.billsReservedMinor,
-    creditOwedMinor: newPeriodComponents.creditOwedMinor,
-    setAsidesMinor: newPeriodComponents.setAsidesMinor,
-    todayIso,
-    nextSalaryDate: nextSalaryDueDateAfterAdvance,
-  });
+
+  // Salary in home currency actually added to spendable cash (0 if receiving account is not spendable).
+  // N4: Never substitute a raw foreign amount if the rate is missing.
+  let salaryAmountHomeMinor = 0;
+  const snapshotMissingPairs = new Set(postSnapshot.summary.missingRatePairs);
+  if (salaryAccountIncludeInSpendable) {
+    if (salaryAccountCurrency === homeCurrency) {
+      salaryAmountHomeMinor = salaryAmountAccountMinor;
+    } else {
+      const salaryRate = resolveCurrencyPairRate({
+        fromCurrency: salaryAccountCurrency,
+        toCurrency: homeCurrency,
+        homeCurrency,
+        fromAccount: {
+          currency: salaryAccountCurrency,
+          customRateToHome: salaryAccountCustomRate,
+        },
+        dailyRates: postSnapshot.dailyQuotes,
+      });
+      if (salaryRate) {
+        salaryAmountHomeMinor = convertMinorUnitsRational(
+          salaryAmountAccountMinor,
+          salaryAccountCurrency,
+          homeCurrency,
+          salaryRate.rate,
+        );
+      } else {
+        snapshotMissingPairs.add(`${salaryAccountCurrency}->${homeCurrency}`);
+      }
+    }
+  }
+
+  const finalMissingPairs = Array.from(snapshotMissingPairs).sort();
+
+  const [finalPeriod] = await tx
+    .update(period)
+    .set({
+      salaryAmountHomeMinor,
+      billsReservedMinor: postSnapshot.summary.breakdown.billsReservedMinor,
+      creditOwedMinor: postSnapshot.summary.breakdown.creditOwedMinor,
+      setAsidesMinor: postSnapshot.summary.breakdown.setAsidesMinor,
+      savingMinor: floorMinor,
+      sweptMinor: sweepMinor,
+      safeToSpendAfterMinor: postSnapshot.summary.safeToSpendMinor,
+      sweepSkippedIncomplete,
+      missingRatePairs: finalMissingPairs,
+    })
+    .where(and(eq(period.userId, userId), eq(period.id, createdPeriod.id)))
+    .returning();
 
   return {
-    period: createdPeriod,
-    salaryAmountHomeMinor,
-    billsReservedMinor: newPeriodComponents.billsReservedMinor,
-    creditOwedMinor: newPeriodComponents.creditOwedMinor,
-    setAsidesMinor: newPeriodComponents.setAsidesMinor,
-    savingMinor: floorMinor,
-    sweptMinor: sweepMinor,
-    safeToSpendAfterMinor: safeAfter.safeToSpendMinor,
+    ok: true as const,
+    snapshot: buildSnapshotFromPeriod(finalPeriod),
+    updatedItem,
   };
 };
 
@@ -709,37 +1066,57 @@ export async function loadExistingPaydayPlanTx(
     .limit(1);
   if (!p) return null;
 
-  const remainder = toSafeInteger(
-    BigInt(p.salaryAmountHomeMinor) -
-      BigInt(p.billsReservedMinor) -
-      BigInt(p.creditOwedMinor) -
-      BigInt(p.setAsidesMinor) -
-      BigInt(p.savingMinor),
-    "Payday remainder",
+  const [settingsRow] = await tx
+    .select({ homeCurrency: userSettings.homeCurrency })
+    .from(userSettings)
+    .where(eq(userSettings.userId, userId))
+    .limit(1);
+
+  const homeCurrency = settingsRow?.homeCurrency ?? "EGP";
+  const hydrated = await hydratePeriodLiveSalaryTx(
+    tx,
+    userId,
+    p,
+    homeCurrency,
+    [],
   );
 
-  return {
-    period: p,
-    salaryAmountHomeMinor: p.salaryAmountHomeMinor,
-    billsReservedMinor: p.billsReservedMinor,
-    creditOwedMinor: p.creditOwedMinor,
-    setAsidesMinor: p.setAsidesMinor,
-    savingMinor: p.savingMinor,
-    sweptMinor: p.sweptMinor,
-    safeToSpendAfterMinor: remainder,
-  };
+  return buildSnapshotFromPeriod(hydrated);
 }
 
 export async function getPeriodById(
   userId: string,
   periodId: string,
 ): Promise<PeriodRow | null> {
-  const [row] = await db
-    .select()
-    .from(period)
-    .where(and(eq(period.userId, userId), eq(period.id, periodId)))
-    .limit(1);
-  return row ?? null;
+  const [row, settings] = await Promise.all([
+    db
+      .select()
+      .from(period)
+      .where(and(eq(period.userId, userId), eq(period.id, periodId)))
+      .limit(1)
+      .then((rows) => rows[0] ?? null),
+    getOrCreateUserSettings(userId),
+  ]);
+  if (!row) return null;
+
+  const ratesMap = await getRatesToHome(
+    settings.homeCurrency,
+    settings.activeCurrencies,
+    { cacheOnly: true },
+  );
+  const dailyQuotes: RateQuote[] = Array.from(ratesMap.values()).map((r) => ({
+    base: r.base,
+    quote: r.quote,
+    rate: r.rate,
+  }));
+
+  return hydratePeriodLiveSalaryTx(
+    db,
+    userId,
+    row,
+    settings.homeCurrency,
+    dailyQuotes,
+  );
 }
 
 export async function updatePeriodSaving(
@@ -747,10 +1124,13 @@ export async function updatePeriodSaving(
   periodId: string,
   savingMinor: number,
 ): Promise<
-  | { ok: true; period: PeriodRow }
-  | { ok: false; status: number; error: string }
+  | { ok: true; period: PeriodRow; paydayPlan: PaydayPlanSnapshot }
+  | { ok: false; status: number; code?: string; error: string }
 > {
   return db.transaction(async (tx) => {
+    // I2: Every pot writer takes the user-settings row lock and validates pot balance >= 0.
+    const settings = await lockUserSettingsTx(tx, userId);
+
     const [existing] = await tx
       .select()
       .from(period)
@@ -761,23 +1141,49 @@ export async function updatePeriodSaving(
       return { ok: false as const, status: 404, error: "Period not found" };
     }
 
+    const potRows = await tx
+      .select({
+        id: potEntry.id,
+        kind: potEntry.kind,
+        periodId: potEntry.periodId,
+        amountMinor: potEntry.amountMinor,
+      })
+      .from(potEntry)
+      .where(eq(potEntry.userId, userId));
+
+    const floorEntry = potRows.find(
+      (r) => r.periodId === periodId && r.kind === "floor",
+    );
+    let currentSum = BigInt(0);
+    for (const r of potRows) currentSum += BigInt(r.amountMinor);
+    const oldFloor = floorEntry ? BigInt(floorEntry.amountMinor) : BigInt(0);
+    const nextPotSum = currentSum - oldFloor + BigInt(savingMinor);
+
+    if (nextPotSum < BigInt(0)) {
+      return {
+        ok: false as const,
+        status: 409,
+        code: "INSUFFICIENT_POT_BALANCE",
+        error:
+          "Cannot reduce saving below what has already been withdrawn or invested from the pot",
+      };
+    }
+
+    const nextSafeToSpendAfterMinor = toSafeInteger(
+      BigInt(existing.safeToSpendAfterMinor) +
+        BigInt(existing.savingMinor) -
+        BigInt(savingMinor),
+      "Safe to spend after",
+    );
+
     const [updated] = await tx
       .update(period)
-      .set({ savingMinor })
+      .set({
+        savingMinor,
+        safeToSpendAfterMinor: nextSafeToSpendAfterMinor,
+      })
       .where(and(eq(period.userId, userId), eq(period.id, periodId)))
       .returning();
-
-    const [floorEntry] = await tx
-      .select()
-      .from(potEntry)
-      .where(
-        and(
-          eq(potEntry.userId, userId),
-          eq(potEntry.periodId, periodId),
-          eq(potEntry.kind, "floor"),
-        ),
-      )
-      .limit(1);
 
     if (floorEntry) {
       await tx
@@ -797,13 +1203,27 @@ export async function updatePeriodSaving(
       });
     }
 
-    return { ok: true as const, period: updated };
+    const hydrated = await hydratePeriodLiveSalaryTx(
+      tx,
+      userId,
+      updated,
+      settings.homeCurrency,
+      [],
+    );
+
+    return {
+      ok: true as const,
+      period: hydrated,
+      paydayPlan: buildSnapshotFromPeriod(hydrated),
+    };
   });
 }
 
-export async function listPotEntries(
-  userId: string,
-): Promise<{ balanceMinor: number; entries: PotEntryRow[] }> {
+export async function listPotEntries(userId: string): Promise<{
+  balanceMinor: number;
+  investedTotalMinor: number;
+  entries: PotEntryRow[];
+}> {
   const entries = await db
     .select()
     .from(potEntry)
@@ -811,8 +1231,18 @@ export async function listPotEntries(
     .orderBy(desc(potEntry.occurredOn), desc(potEntry.createdAt));
 
   let sum = BigInt(0);
-  for (const e of entries) sum += BigInt(e.amountMinor);
-  return { balanceMinor: toSafeInteger(sum, "Pot balance"), entries };
+  let invested = BigInt(0);
+  for (const e of entries) {
+    sum += BigInt(e.amountMinor);
+    if (e.kind === "invest") {
+      invested += -BigInt(e.amountMinor);
+    }
+  }
+  return {
+    balanceMinor: toSafeInteger(sum, "Pot balance"),
+    investedTotalMinor: toSafeInteger(invested, "Invested total"),
+    entries,
+  };
 }
 
 export async function getPotEntryById(
@@ -830,13 +1260,18 @@ export async function getPotEntryById(
 export async function createManualPotEntry(
   userId: string,
   input: {
-    kind: "manual" | "withdraw";
+    kind: "manual" | "withdraw" | "invest";
     amountMinor: number;
     occurredOn?: string;
     note?: string | null;
   },
 ): Promise<
-  | { ok: true; entry: PotEntryRow; balanceMinor: number }
+  | {
+      ok: true;
+      entry: PotEntryRow;
+      balanceMinor: number;
+      investedTotalMinor: number;
+    }
   | { ok: false; status: number; code?: string; error: string }
 > {
   return db.transaction(async (tx) => {
@@ -855,26 +1290,44 @@ export async function createManualPotEntry(
     }
 
     const existingRows = await tx
-      .select({ amountMinor: potEntry.amountMinor })
+      .select({ kind: potEntry.kind, amountMinor: potEntry.amountMinor })
       .from(potEntry)
       .where(eq(potEntry.userId, userId));
     let currentSum = BigInt(0);
-    for (const r of existingRows) currentSum += BigInt(r.amountMinor);
+    let currentInvested = BigInt(0);
+    for (const r of existingRows) {
+      currentSum += BigInt(r.amountMinor);
+      if (r.kind === "invest") {
+        currentInvested += -BigInt(r.amountMinor);
+      }
+    }
 
     const signedAmount =
-      input.kind === "withdraw" ? -input.amountMinor : input.amountMinor;
+      input.kind === "withdraw" || input.kind === "invest"
+        ? -input.amountMinor
+        : input.amountMinor;
     const nextSum = currentSum + BigInt(signedAmount);
 
-    if (input.kind === "withdraw" && nextSum < BigInt(0)) {
+    // I2: Pot balance can never go below zero (409).
+    if (nextSum < BigInt(0)) {
       return {
         ok: false as const,
-        status: 400,
+        status: 409,
         code: "INSUFFICIENT_POT_BALANCE",
-        error: "Withdrawal exceeds current savings pot balance",
+        error:
+          input.kind === "invest"
+            ? "Invested amount exceeds current savings pot balance"
+            : "Withdrawal exceeds current savings pot balance",
       };
     }
 
+    const nextInvested =
+      input.kind === "invest"
+        ? currentInvested + BigInt(input.amountMinor)
+        : currentInvested;
+
     const balanceMinor = toSafeInteger(nextSum, "Pot balance");
+    const investedTotalMinor = toSafeInteger(nextInvested, "Invested total");
 
     const [created] = await tx
       .insert(potEntry)
@@ -888,19 +1341,77 @@ export async function createManualPotEntry(
       })
       .returning();
 
-    return { ok: true as const, entry: created, balanceMinor };
+    return {
+      ok: true as const,
+      entry: created,
+      balanceMinor,
+      investedTotalMinor,
+    };
   });
 }
 
 export async function deletePotEntry(
   userId: string,
   entryId: string,
-): Promise<boolean> {
-  const deleted = await db
-    .delete(potEntry)
-    .where(and(eq(potEntry.userId, userId), eq(potEntry.id, entryId)))
-    .returning({ id: potEntry.id });
-  return deleted.length > 0;
+): Promise<
+  | { ok: true; balanceMinor: number }
+  | { ok: false; status: number; code?: string; error: string }
+> {
+  return db.transaction(async (tx) => {
+    // I2: Take user-settings lock, forbid deleting automatic entries, validate pot >= 0.
+    await lockUserSettingsTx(tx, userId);
+
+    const [target] = await tx
+      .select()
+      .from(potEntry)
+      .where(and(eq(potEntry.userId, userId), eq(potEntry.id, entryId)))
+      .for("update");
+
+    if (!target) {
+      return {
+        ok: false as const,
+        status: 404,
+        code: "NOT_FOUND",
+        error: "Pot entry not found",
+      };
+    }
+
+    if (target.kind === "floor" || target.kind === "sweep") {
+      return {
+        ok: false as const,
+        status: 409,
+        code: "AUTOMATIC_POT_ENTRY",
+        error: "Automatic pot entries can only be changed through their period",
+      };
+    }
+
+    const allRows = await tx
+      .select({ amountMinor: potEntry.amountMinor })
+      .from(potEntry)
+      .where(eq(potEntry.userId, userId));
+
+    let currentSum = BigInt(0);
+    for (const r of allRows) currentSum += BigInt(r.amountMinor);
+    const nextSum = currentSum - BigInt(target.amountMinor);
+
+    if (nextSum < BigInt(0)) {
+      return {
+        ok: false as const,
+        status: 409,
+        code: "INSUFFICIENT_POT_BALANCE",
+        error: "Deleting this entry would make the savings pot balance negative",
+      };
+    }
+
+    await tx
+      .delete(potEntry)
+      .where(and(eq(potEntry.userId, userId), eq(potEntry.id, entryId)));
+
+    return {
+      ok: true as const,
+      balanceMinor: toSafeInteger(nextSum, "Pot balance"),
+    };
+  });
 }
 
 export async function getGoal(userId: string): Promise<GoalRow | null> {
@@ -950,6 +1461,7 @@ export interface CatchUpInput {
   accounts: {
     accountId: string;
     enteredBalanceMinor: number;
+    expectedCalculatedBalanceMinor: number;
   }[];
   namedSpends?: {
     accountId: string;
@@ -990,7 +1502,11 @@ export async function executeCatchUp(
       const todayIso = getTodayInTimeZone(settings.timezone);
       const occurredOn = input.occurredOn ?? todayIso;
       if (!isBoundedIsoDate(occurredOn)) {
-        return { ok: false as const, status: 400, error: "Invalid catch-up date" };
+        return {
+          ok: false as const,
+          status: 400,
+          error: "Invalid catch-up date",
+        };
       }
       if (occurredOn > todayIso) {
         return {
@@ -1055,14 +1571,35 @@ export async function executeCatchUp(
         };
       }
 
-      const namedSpends = input.namedSpends ?? [];
-      const uniqueAccountIds = Array.from(
-        new Set([
-          ...input.accounts.map((a) => a.accountId),
-          ...namedSpends.map((s) => s.accountId),
-        ]),
-      );
+      // I5: Account ids in the balance list must be unique.
+      const accountIdSet = new Set<string>();
+      for (const entry of input.accounts) {
+        if (accountIdSet.has(entry.accountId)) {
+          return {
+            ok: false as const,
+            status: 400,
+            code: "DUPLICATE_ACCOUNT",
+            error: "Duplicate account in catch-up balance list",
+          };
+        }
+        accountIdSet.add(entry.accountId);
+      }
 
+      const namedSpends = input.namedSpends ?? [];
+
+      // I5: Every named spend must belong to an account in the balance list.
+      for (const spend of namedSpends) {
+        if (!accountIdSet.has(spend.accountId)) {
+          return {
+            ok: false as const,
+            status: 400,
+            code: "SPEND_ACCOUNT_NOT_IN_LIST",
+            error: "Named spend must belong to an account in the balance list",
+          };
+        }
+      }
+
+      const uniqueAccountIds = Array.from(accountIdSet);
       if (uniqueAccountIds.length === 0) {
         return {
           ok: false as const,
@@ -1092,6 +1629,18 @@ export async function executeCatchUp(
         };
       }
 
+      // I4: Catch-up rows must reference active accounts.
+      for (const acc of lockedAccounts) {
+        if (acc.archived) {
+          return {
+            ok: false as const,
+            status: 400,
+            code: "ACCOUNT_ARCHIVED",
+            error: "Cannot run catch-up on an archived account",
+          };
+        }
+      }
+
       const accountMap = new Map(lockedAccounts.map((a) => [a.id, a]));
 
       // Validate named spend categories
@@ -1116,7 +1665,11 @@ export async function executeCatchUp(
         if (spend.categoryId) {
           const c = validCatMap.get(spend.categoryId);
           if (!c) {
-            return { ok: false as const, status: 404, error: "Category not found" };
+            return {
+              ok: false as const,
+              status: 404,
+              error: "Category not found",
+            };
           }
           if (c.kind !== "expense") {
             return {
@@ -1147,18 +1700,61 @@ export async function executeCatchUp(
           type: acc.type,
           calculatedBalanceMinor,
           enteredBalanceMinor: entry.enteredBalanceMinor,
+          expectedCalculatedBalanceMinor: entry.expectedCalculatedBalanceMinor,
         };
       });
 
-      const adjustments = computeCatchUpAdjustments(
+      // I5: Under the lock, reject with 409 if any current calculated balance differs from what the client was shown.
+      for (const item of catchUpInputs) {
+        if (
+          item.calculatedBalanceMinor !== item.expectedCalculatedBalanceMinor
+        ) {
+          return {
+            ok: false as const,
+            status: 409,
+            code: "STALE_BALANCES",
+            error: "Balances changed since you opened catch-up. Please review.",
+          };
+        }
+      }
+
+      const mappedSpends = namedSpends.map((s) => ({
+        accountId: s.accountId,
+        amountMinor: s.amountMinor,
+        categoryId: s.categoryId ?? null,
+        note: s.note ?? null,
+      }));
+
+      // I5: Named spends may not exceed that account's spending gap.
+      const spendValidation = validateCatchUpNamedSpends(
         catchUpInputs,
-        namedSpends.map((s) => ({
-          accountId: s.accountId,
-          amountMinor: s.amountMinor,
-          categoryId: s.categoryId ?? null,
-          note: s.note ?? null,
-        })),
+        mappedSpends,
       );
+      if (!spendValidation.ok) {
+        return {
+          ok: false as const,
+          status: 400,
+          code: spendValidation.code,
+          error:
+            spendValidation.code === "NAMED_SPEND_EXCEEDS_GAP"
+              ? "Named spends cannot exceed the account's spending gap"
+              : "Named spend must belong to an account in the balance list",
+        };
+      }
+
+      const adjustments = computeCatchUpAdjustments(catchUpInputs, mappedSpends);
+
+      // I5: Generated adjustments must respect the single-amount limit.
+      for (const adj of adjustments) {
+        if (Math.abs(adj.adjustmentAmountMinor) > MAX_AMOUNT_MINOR) {
+          return {
+            ok: false as const,
+            status: 400,
+            code: "AMOUNT_LIMIT_EXCEEDED",
+            error: "Generated adjustment exceeds the single-amount limit",
+          };
+        }
+      }
 
       await tx.insert(catchUp).values({
         id: input.id,
@@ -1285,21 +1881,6 @@ export interface OnboardingInput {
   } | null;
 }
 
-function computeNextDueDateForDay(todayIso: string, usualDay: number): string {
-  const year = Number(todayIso.slice(0, 4));
-  const month = Number(todayIso.slice(5, 7));
-  const todayDay = Number(todayIso.slice(8, 10));
-
-  const thisMonthClamped = Math.min(usualDay, daysInMonth(year, month));
-  if (thisMonthClamped >= todayDay) {
-    return formatYmd(year, month, thisMonthClamped);
-  }
-  const nextYear = month === 12 ? year + 1 : year;
-  const nextMonth = month === 12 ? 1 : month + 1;
-  const nextClamped = Math.min(usualDay, daysInMonth(nextYear, nextMonth));
-  return formatYmd(nextYear, nextMonth, nextClamped);
-}
-
 export async function completeOnboarding(
   userId: string,
   input: OnboardingInput,
@@ -1331,7 +1912,33 @@ export async function completeOnboarding(
     null;
 
   return db.transaction(async (tx) => {
+    // I3: Under the settings lock, reject (409) if onboardingCompletedAt is set or any account already exists.
     const settings = await lockUserSettingsTx(tx, userId);
+
+    if (settings.onboardingCompletedAt !== null) {
+      return {
+        ok: false as const,
+        status: 409,
+        code: "ONBOARDING_ALREADY_COMPLETED",
+        error: "Onboarding has already been completed",
+      };
+    }
+
+    const [existingAccount] = await tx
+      .select({ id: financialAccount.id })
+      .from(financialAccount)
+      .where(eq(financialAccount.userId, userId))
+      .limit(1);
+
+    if (existingAccount) {
+      return {
+        ok: false as const,
+        status: 409,
+        code: "ONBOARDING_ALREADY_COMPLETED",
+        error: "Onboarding has already been completed",
+      };
+    }
+
     const activeSet = new Set(settings.activeCurrencies);
 
     for (const acc of input.accounts) {
@@ -1353,11 +1960,27 @@ export async function completeOnboarding(
       };
     }
 
+    // I3: Compute first due date with bounded schedule helper (no dates past 2100).
+    const todayIso = getTodayInTimeZone(settings.timezone);
+    let nextDueDate: string;
+    try {
+      nextDueDate = computeFirstDueDateForDay(todayIso, input.salary.usualDay);
+    } catch {
+      return {
+        ok: false as const,
+        status: 400,
+        code: "DATE_OUT_OF_RANGE",
+        error: "Next due date would exceed supported date range (2000-2100)",
+      };
+    }
+
     const createdAccounts: FinancialAccountRow[] = [];
     for (let i = 0; i < input.accounts.length; i++) {
       const acc = input.accounts[i];
       const isCredit = acc.type === "credit";
-      const billingMode = isCredit ? (acc.creditBillingMode ?? "statement") : null;
+      const billingMode = isCredit
+        ? (acc.creditBillingMode ?? "statement")
+        : null;
       const includeInSpendable =
         acc.includeInSpendable ??
         defaultIncludeInSpendable(acc.type, acc.currency, settings.homeCurrency);
@@ -1385,11 +2008,6 @@ export async function completeOnboarding(
     }
 
     const receivingAccount = createdAccounts[input.salary.receivingAccountIndex];
-    const todayIso = getTodayInTimeZone(settings.timezone);
-    const nextDueDate = computeNextDueDateForDay(
-      todayIso,
-      input.salary.usualDay,
-    );
 
     // Ensure no other active salary item conflicts with the unique partial index.
     await tx
@@ -1426,6 +2044,7 @@ export async function completeOnboarding(
       .update(userSettings)
       .set({
         minimumMonthlySavingMinor: input.minimumMonthlySavingMinor,
+        onboardingCompletedAt: new Date(),
       })
       .where(eq(userSettings.userId, userId))
       .returning();

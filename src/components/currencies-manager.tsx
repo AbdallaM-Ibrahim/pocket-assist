@@ -22,6 +22,7 @@ interface CurrenciesManagerProps {
   initialHomeCurrency: string;
   initialActiveCurrencies: string[];
   lockedCurrencies: string[];
+  homeCurrencyLocked: boolean;
   catalog: ApiCurrencyCatalogItem[];
   fromFallback: boolean;
 }
@@ -30,6 +31,7 @@ export function CurrenciesManager({
   initialHomeCurrency,
   initialActiveCurrencies,
   lockedCurrencies,
+  homeCurrencyLocked,
   catalog,
   fromFallback,
 }: CurrenciesManagerProps) {
@@ -146,6 +148,16 @@ export function CurrenciesManager({
         body: JSON.stringify({ homeCurrency: nextHome }),
       });
       if (!res.ok) {
+        if (res.status === 409) {
+          const data = (await res.json().catch(() => null)) as {
+            code?: string;
+          } | null;
+          if (data?.code === "HOME_CURRENCY_LOCKED") {
+            setError(t("homeCurrencyLockedReason"));
+            setPendingHomeCurrency(null);
+            return;
+          }
+        }
         setError(tCommon("errorGeneric"));
         return;
       }
@@ -199,15 +211,18 @@ export function CurrenciesManager({
           <select
             id={`${idPrefix}-home-currency`}
             aria-label={t("homeCurrencyLabel")}
+            aria-describedby={
+              homeCurrencyLocked ? `${idPrefix}-home-locked` : undefined
+            }
             value={homeCurrency}
-            disabled={savingCode !== null}
+            disabled={savingCode !== null || homeCurrencyLocked}
             onChange={(e) => {
               const next = e.target.value;
               if (next !== homeCurrency) {
                 setPendingHomeCurrency(next);
               }
             }}
-            className="flex min-h-11 w-full max-w-xs rounded-lg border border-input bg-background px-3 py-2 font-mono text-base uppercase text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            className="flex min-h-11 w-full max-w-xs rounded-lg border border-input bg-background px-3 py-2 font-mono text-base uppercase text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-60"
           >
             {activeCurrencies.map((code) => (
               <option key={code} value={code}>
@@ -215,6 +230,15 @@ export function CurrenciesManager({
               </option>
             ))}
           </select>
+
+          {homeCurrencyLocked ? (
+            <p
+              id={`${idPrefix}-home-locked`}
+              className="text-xs text-muted-foreground"
+            >
+              {t("homeCurrencyLockedReason")}
+            </p>
+          ) : null}
 
           {statusMessage ? (
             <p role="status" className="text-sm text-foreground">

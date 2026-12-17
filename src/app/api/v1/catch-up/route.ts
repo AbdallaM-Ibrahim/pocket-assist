@@ -21,6 +21,7 @@ const catchUpSchema = z
           .object({
             accountId: uuidSchema,
             enteredBalanceMinor: signedAmountMinorSchema,
+            expectedCalculatedBalanceMinor: signedAmountMinorSchema,
           })
           .strict(),
       )

@@ -1,7 +1,19 @@
 import type { AccountType } from "./accounts";
 import { addCalendarDays, diffCalendarDays } from "./dates";
-import { divideRoundHalfAwayFromZero } from "./exchange";
-import { toSafeInteger } from "./money";
+import {
+  convertMinorUnitsRational,
+  divideRoundHalfAwayFromZero,
+  resolveCurrencyPairRate,
+  type RateQuote,
+} from "./exchange";
+import { MAX_AMOUNT_MINOR, toSafeInteger } from "./money";
+import {
+  advanceDueDate,
+  allocateWalletBalanceAcrossBills,
+  computeSubscriptionMetrics,
+  type RecurringIntervalUnit,
+  type RecurringKind,
+} from "./recurring";
 
 export interface SafeToSpendBreakdown {
   spendableCashMinor: number;
@@ -13,15 +25,381 @@ export interface SafeToSpendBreakdown {
 
 export interface SafeToSpendResult {
   safeToSpendMinor: number;
-  perDayMinor: number;
-  daysUntilSalary: number;
+  /** Per-day allowance in home currency, or null when no salary item is set. */
+  perDayMinor: number | null;
+  /**
+   * Raw calendar days from today until next expected salary:
+   * positive = future, 0 = salary expected today, negative = late, null = no salary set.
+   */
+  daysUntilSalary: number | null;
   breakdown: SafeToSpendBreakdown;
+}
+
+export interface PlanAccountInput {
+  id: string;
+  type: AccountType;
+  currency: string;
+  archived: boolean;
+  includeInSpendable: boolean;
+  balanceMinor: number;
+  customRateToHome: string | null;
+}
+
+export interface PlanRecurringInput {
+  id: string;
+  kind: RecurringKind;
+  active: boolean;
+  startsPeriod: boolean;
+  currency: string;
+  expectedAmountMinor: number;
+  intervalUnit: RecurringIntervalUnit;
+  intervalCount: number;
+  anchorDay: number;
+  nextDueDate: string;
+  lastPaidDate: string | null;
+  createdOn: string;
+  defaultAccountId: string | null;
+}
+
+export interface AssembledSafeToSpendInputs {
+  spendableCashMinor: number;
+  billsReservedMinor: number;
+  creditOwedMinor: number;
+  setAsidesMinor: number;
+  salaryItemId: string | null;
+  nextSalaryDate: string | null;
+  incomplete: boolean;
+  missingRatePairs: string[];
+  missingRateCurrencies: string[];
+}
+
+const MAX_BILL_OCCURRENCES_IN_HORIZON = 120;
+
+/**
+ * Pure domain assembly of Safe-to-Spend inputs from plain account, recurring,
+ * and daily rate data (N4, N5, N10):
+ * - Spendable cash: active non-credit accounts with `includeInSpendable`.
+ * - Credit owed: active credit accounts (statement or per-purchase) with balance > 0.
+ * - Horizon: strictly before `nextSalaryDate` when in the future; `<= todayIso` when
+ *   salary is today or late; next 30 days (`<= todayIso + 30`) when no salary is set.
+ * - Bills: reserves every unpaid occurrence in the horizon. If a bill's default
+ *   account is an active non-spendable wallet, allocates the wallet balance once
+ *   across all its unpaid occurrences in due-date order and reserves only the net
+ *   top-up needed. If the wallet is itself spendable, reserves the full bill
+ *   (no double-counting).
+ * - Subscriptions: reserves accrued set-aside, or the full renewal price (whichever
+ *   is larger, counted once) when the renewal falls before the next expected salary.
+ * - Missing rates: records every missing pair `"FROM->TO"` and flags `incomplete`.
+ */
+export function assembleSafeToSpendInputs(params: {
+  homeCurrency: string;
+  todayIso: string;
+  accounts: readonly PlanAccountInput[];
+  recurringItems: readonly PlanRecurringInput[];
+  dailyRates: readonly RateQuote[];
+  nextSalaryDateOverride?: string | null;
+}): AssembledSafeToSpendInputs {
+  const { homeCurrency, todayIso, accounts, recurringItems, dailyRates } =
+    params;
+
+  const missingPairs = new Set<string>();
+  const missingCurrencies = new Set<string>();
+  const recordMissingPair = (from: string, to: string) => {
+    missingPairs.add(`${from}->${to}`);
+    if (from !== homeCurrency) missingCurrencies.add(from);
+    if (to !== homeCurrency) missingCurrencies.add(to);
+  };
+
+  const accountById = new Map<string, PlanAccountInput>();
+  for (const acc of accounts) {
+    accountById.set(acc.id, acc);
+  }
+
+  let spendableCash = BigInt(0);
+  let creditOwed = BigInt(0);
+
+  for (const acc of accounts) {
+    if (acc.archived) continue;
+    if (acc.type === "credit") {
+      if (acc.balanceMinor <= 0) continue;
+      const rate = resolveCurrencyPairRate({
+        fromCurrency: acc.currency,
+        toCurrency: homeCurrency,
+        homeCurrency,
+        fromAccount: acc,
+        dailyRates,
+      });
+      if (!rate) {
+        recordMissingPair(acc.currency, homeCurrency);
+      } else {
+        const homeMinor = convertMinorUnitsRational(
+          acc.balanceMinor,
+          acc.currency,
+          homeCurrency,
+          rate.rate,
+        );
+        if (homeMinor > 0) {
+          creditOwed += BigInt(homeMinor);
+        }
+      }
+    } else if (acc.includeInSpendable) {
+      const rate = resolveCurrencyPairRate({
+        fromCurrency: acc.currency,
+        toCurrency: homeCurrency,
+        homeCurrency,
+        fromAccount: acc,
+        dailyRates,
+      });
+      if (!rate) {
+        recordMissingPair(acc.currency, homeCurrency);
+      } else {
+        const homeMinor = convertMinorUnitsRational(
+          acc.balanceMinor,
+          acc.currency,
+          homeCurrency,
+          rate.rate,
+        );
+        spendableCash += BigInt(homeMinor);
+      }
+    }
+  }
+
+  const salaryItem =
+    recurringItems.find(
+      (r) => r.kind === "income" && r.active && r.startsPeriod,
+    ) ?? null;
+
+  const effectiveSalaryDate =
+    params.nextSalaryDateOverride !== undefined
+      ? params.nextSalaryDateOverride
+      : (salaryItem?.nextDueDate ?? null);
+
+  // Horizon cutoff (exclusive):
+  // - Future salary date: strictly before next salary date
+  // - Salary today or late: through today (overdue + due today)
+  // - No salary item: overdue + next 30 days
+  const billsCutoffExclusive =
+    effectiveSalaryDate !== null
+      ? effectiveSalaryDate > todayIso
+        ? effectiveSalaryDate
+        : addCalendarDays(todayIso, 1)
+      : addCalendarDays(todayIso, 31);
+
+  let billsReserved = BigInt(0);
+  let setAsides = BigInt(0);
+
+  // Collect occurrences for bills paid from non-spendable active wallets so each
+  // wallet's balance is allocated once across all its due occurrences in order.
+  const walletOccurrencesByWalletId = new Map<
+    string,
+    { id: string; nextDueDate: string; expectedInWalletMinor: number | null }[]
+  >();
+
+  for (const item of recurringItems) {
+    if (!item.active) continue;
+
+    const linkedAccount = item.defaultAccountId
+      ? (accountById.get(item.defaultAccountId) ?? null)
+      : null;
+
+    if (item.kind === "bill") {
+      // Enumerate every unpaid occurrence strictly before billsCutoffExclusive.
+      const occurrenceDates: string[] = [];
+      let cursorDate = item.nextDueDate;
+      while (
+        cursorDate < billsCutoffExclusive &&
+        occurrenceDates.length < MAX_BILL_OCCURRENCES_IN_HORIZON
+      ) {
+        occurrenceDates.push(cursorDate);
+        try {
+          cursorDate = advanceDueDate(cursorDate, {
+            intervalUnit: item.intervalUnit,
+            intervalCount: item.intervalCount,
+            anchorDay: item.anchorDay,
+          });
+        } catch {
+          break;
+        }
+      }
+
+      if (occurrenceDates.length === 0) continue;
+
+      const usesNonSpendableWallet =
+        linkedAccount !== null &&
+        !linkedAccount.archived &&
+        linkedAccount.type === "wallet" &&
+        !linkedAccount.includeInSpendable;
+
+      if (usesNonSpendableWallet && linkedAccount) {
+        let expectedInWalletMinor: number | null = null;
+        if (item.currency === linkedAccount.currency) {
+          expectedInWalletMinor = item.expectedAmountMinor;
+        } else {
+          const toWalletRate = resolveCurrencyPairRate({
+            fromCurrency: item.currency,
+            toCurrency: linkedAccount.currency,
+            homeCurrency,
+            toAccount: linkedAccount,
+            dailyRates,
+          });
+          if (toWalletRate) {
+            expectedInWalletMinor = convertMinorUnitsRational(
+              item.expectedAmountMinor,
+              item.currency,
+              linkedAccount.currency,
+              toWalletRate.rate,
+            );
+          } else {
+            recordMissingPair(item.currency, linkedAccount.currency);
+          }
+        }
+
+        const list = walletOccurrencesByWalletId.get(linkedAccount.id) ?? [];
+        for (let i = 0; i < occurrenceDates.length; i++) {
+          list.push({
+            id: `${item.id}#${i}`,
+            nextDueDate: occurrenceDates[i],
+            expectedInWalletMinor,
+          });
+        }
+        walletOccurrencesByWalletId.set(linkedAccount.id, list);
+      } else {
+        // Regular account, no account, archived wallet, or spendable wallet:
+        // reserve the full bill amount in home currency for every occurrence.
+        const rateToHome = resolveCurrencyPairRate({
+          fromCurrency: item.currency,
+          toCurrency: homeCurrency,
+          homeCurrency,
+          fromAccount: linkedAccount,
+          dailyRates,
+        });
+        if (!rateToHome) {
+          recordMissingPair(item.currency, homeCurrency);
+        } else {
+          const singleHomeMinor = Math.max(
+            0,
+            convertMinorUnitsRational(
+              item.expectedAmountMinor,
+              item.currency,
+              homeCurrency,
+              rateToHome.rate,
+            ),
+          );
+          billsReserved +=
+            BigInt(singleHomeMinor) * BigInt(occurrenceDates.length);
+        }
+      }
+    } else if (item.kind === "subscription") {
+      const rateToHome = resolveCurrencyPairRate({
+        fromCurrency: item.currency,
+        toCurrency: homeCurrency,
+        homeCurrency,
+        fromAccount: linkedAccount,
+        dailyRates,
+      });
+      if (!rateToHome) {
+        recordMissingPair(item.currency, homeCurrency);
+        continue;
+      }
+
+      const metrics = computeSubscriptionMetrics({
+        amountMinor: item.expectedAmountMinor,
+        currency: item.currency,
+        homeCurrency,
+        intervalUnit: item.intervalUnit,
+        intervalCount: item.intervalCount,
+        nextDueDate: item.nextDueDate,
+        lastPaidDate: item.lastPaidDate,
+        createdOn: item.createdOn,
+        todayIso,
+        rateToHome: rateToHome.rate,
+      });
+
+      if (
+        metrics.setAsideHomeMinor === null ||
+        metrics.amountHomeMinor === null
+      ) {
+        recordMissingPair(item.currency, homeCurrency);
+        continue;
+      }
+
+      // If renewal falls before the next expected salary, reserve the full renewal
+      // (the larger of accrued set-aside and full price, counted once).
+      const reservedForSub =
+        item.nextDueDate < billsCutoffExclusive
+          ? Math.max(metrics.setAsideHomeMinor, metrics.amountHomeMinor)
+          : metrics.setAsideHomeMinor;
+      setAsides += BigInt(Math.max(0, reservedForSub));
+    }
+  }
+
+  // Allocate each non-spendable wallet's balance across its due occurrences.
+  for (const [walletId, occurrences] of walletOccurrencesByWalletId.entries()) {
+    const walletAcc = accountById.get(walletId);
+    if (!walletAcc) continue;
+
+    const allocations = allocateWalletBalanceAcrossBills(
+      walletAcc.balanceMinor,
+      occurrences,
+    );
+
+    const walletToHomeRate =
+      walletAcc.currency === homeCurrency
+        ? {
+            rate: { numerator: BigInt(1), denominator: BigInt(1) },
+            decimalRate: "1",
+            source: "same" as const,
+          }
+        : resolveCurrencyPairRate({
+            fromCurrency: walletAcc.currency,
+            toCurrency: homeCurrency,
+            homeCurrency,
+            fromAccount: walletAcc,
+            dailyRates,
+          });
+
+    for (const alloc of allocations.values()) {
+      if (alloc.topUpNeededMinor === null) {
+        continue; // Missing bill->wallet pair already recorded above
+      }
+      if (alloc.topUpNeededMinor <= 0) {
+        continue;
+      }
+      if (!walletToHomeRate) {
+        recordMissingPair(walletAcc.currency, homeCurrency);
+        continue;
+      }
+      const topUpHome = convertMinorUnitsRational(
+        alloc.topUpNeededMinor,
+        walletAcc.currency,
+        homeCurrency,
+        walletToHomeRate.rate,
+      );
+      billsReserved += BigInt(Math.max(0, topUpHome));
+    }
+  }
+
+  const sortedMissingPairs = Array.from(missingPairs).sort();
+  const sortedMissingCurrencies = Array.from(missingCurrencies).sort();
+
+  return {
+    spendableCashMinor: toSafeInteger(spendableCash, "Spendable cash"),
+    billsReservedMinor: toSafeInteger(billsReserved, "Bills reserved"),
+    creditOwedMinor: toSafeInteger(creditOwed, "Credit owed"),
+    setAsidesMinor: toSafeInteger(setAsides, "Subscription set-asides"),
+    salaryItemId: salaryItem?.id ?? null,
+    nextSalaryDate: effectiveSalaryDate,
+    incomplete: sortedMissingPairs.length > 0,
+    missingRatePairs: sortedMissingPairs,
+    missingRateCurrencies: sortedMissingCurrencies,
+  };
 }
 
 /**
  * Core Safe-to-Spend formula (all values in home currency minor units):
  *   safeToSpend = spendableCash - potBalance - billsReserved - creditOwed - setAsides
- *   perDay      = safeToSpend / max(1, daysUntilSalary)
+ *   daysUntilSalary = calendar days until next salary (0 on salary day, negative if late, null if no salary)
+ *   perDay = safeToSpend / max(1, daysUntilSalary) when salary is set, else null
  */
 export function computeSafeToSpend(params: {
   spendableCashMinor: number;
@@ -41,16 +419,21 @@ export function computeSafeToSpend(params: {
   const safeToSpend = spendable - pot - bills - credit - setAsides;
   const safeToSpendMinor = toSafeInteger(safeToSpend, "Safe to spend");
 
-  const rawDays =
+  const daysUntilSalary =
     params.nextSalaryDate !== null
       ? diffCalendarDays(params.todayIso, params.nextSalaryDate)
-      : 1;
-  const daysUntilSalary = Math.max(1, rawDays);
+      : null;
 
-  const perDayMinor = toSafeInteger(
-    divideRoundHalfAwayFromZero(safeToSpend, BigInt(daysUntilSalary)),
-    "Per-day allowance",
-  );
+  const perDayMinor =
+    daysUntilSalary !== null
+      ? toSafeInteger(
+          divideRoundHalfAwayFromZero(
+            safeToSpend,
+            BigInt(Math.max(1, daysUntilSalary)),
+          ),
+          "Per-day allowance",
+        )
+      : null;
 
   return {
     safeToSpendMinor,
@@ -162,9 +545,10 @@ export interface PaydayComputation {
 
 /**
  * Computes payday sweep + floor when salary is received:
- * - First period: no sweep (0).
- * - Later periods: positive leftover safe-to-spend sweeps into the pot;
- *   negative leftover comes out of the pot, never taking the pot below zero.
+ * - First period (or when incomplete rates): no sweep (0).
+ * - Later periods: positive leftover safe-to-spend sweeps into the pot (capped at
+ *   MAX_AMOUNT_MINOR); negative leftover comes out of the pot (capped at pot balance
+ *   and MAX_AMOUNT_MINOR), never taking the pot below zero.
  * - Then the minimum monthly saving (floor) is added to the pot.
  */
 export function computePaydaySweepAndFloor(params: {
@@ -172,16 +556,21 @@ export function computePaydaySweepAndFloor(params: {
   preSalarySafeToSpendMinor: number;
   currentPotBalanceMinor: number;
   minimumMonthlySavingMinor: number;
+  skipSweep?: boolean;
 }): PaydayComputation {
   const floorMinor = Math.max(0, params.minimumMonthlySavingMinor);
   let sweepMinor = 0;
 
-  if (!params.isFirstPeriod) {
+  if (!params.isFirstPeriod && !params.skipSweep) {
     if (params.preSalarySafeToSpendMinor >= 0) {
-      sweepMinor = params.preSalarySafeToSpendMinor;
+      sweepMinor = Math.min(params.preSalarySafeToSpendMinor, MAX_AMOUNT_MINOR);
     } else {
       const availablePot = Math.max(0, params.currentPotBalanceMinor);
-      const deduction = Math.min(-params.preSalarySafeToSpendMinor, availablePot);
+      const deduction = Math.min(
+        -params.preSalarySafeToSpendMinor,
+        availablePot,
+        MAX_AMOUNT_MINOR,
+      );
       sweepMinor = deduction === 0 ? 0 : -deduction;
     }
   }
@@ -196,7 +585,7 @@ export function computePaydaySweepAndFloor(params: {
   return { sweepMinor, floorMinor, newPotBalanceMinor };
 }
 
-export type PotEntryKind = "floor" | "sweep" | "manual" | "withdraw";
+export type PotEntryKind = "floor" | "sweep" | "manual" | "withdraw" | "invest";
 
 export interface PotEntryInput {
   kind: PotEntryKind;
@@ -214,6 +603,8 @@ export interface GoalProjection {
   targetAmountMinor: number;
   targetDate: string;
   potBalanceMinor: number;
+  investedTotalMinor: number;
+  progressMinor: number;
   remainingMinor: number;
   progressPercent: number;
   projectedFinishDate: string | null;
@@ -233,8 +624,14 @@ function ceilDivBigInt(numerator: bigint, denominator: bigint): bigint {
 }
 
 /**
- * Computes pot balance, average monthly pot growth (falling back to the floor),
- * and goal projection.
+ * Computes pot balance, invested total, average monthly net pot growth, and
+ * goal projection:
+ * - `potBalanceMinor` = sum of all pot entries (floor, sweep, manual, withdraw, invest).
+ * - `investedTotalMinor` = sum of `-amountMinor` for `invest` entries (cost basis).
+ * - Goal progress = `potBalanceMinor + investedTotalMinor` (withdraw reduces it; invest does not).
+ * - Average monthly growth is net of withdrawals (and NOT reduced by `invest` entries).
+ *   The configured floor is used only before any period exists (`periodCount === 0`).
+ *   With zero or negative growth, `projectedFinishDate` is null and status is `"behind"`.
  */
 export function computePotAndGoalMetrics(params: {
   entries: readonly PotEntryInput[];
@@ -244,26 +641,35 @@ export function computePotAndGoalMetrics(params: {
   todayIso: string;
 }): {
   potBalanceMinor: number;
+  investedTotalMinor: number;
   averageMonthlyPotGrowthMinor: number;
   goalProjection: GoalProjection | null;
 } {
   let potSum = BigInt(0);
-  let contributionSum = BigInt(0);
+  let investedSum = BigInt(0);
+  let netGrowthSum = BigInt(0);
 
   for (const entry of params.entries) {
-    potSum += BigInt(entry.amountMinor);
-    if (entry.kind !== "withdraw") {
-      contributionSum += BigInt(entry.amountMinor);
+    const amt = BigInt(entry.amountMinor);
+    potSum += amt;
+    if (entry.kind === "invest") {
+      investedSum += -amt;
+    } else {
+      netGrowthSum += amt;
     }
   }
 
   const potBalanceMinor = toSafeInteger(potSum, "Pot balance");
-  const fallbackGrowth = Math.max(0, params.minimumMonthlySavingMinor);
+  const investedTotalMinor = toSafeInteger(investedSum, "Invested total");
+  const progressSum = potSum + investedSum;
+  const progressMinor = toSafeInteger(progressSum, "Goal progress");
 
-  let averageMonthlyPotGrowthMinor = fallbackGrowth;
-  if (params.periodCount > 0 && contributionSum > BigInt(0)) {
+  let averageMonthlyPotGrowthMinor: number;
+  if (params.periodCount === 0) {
+    averageMonthlyPotGrowthMinor = Math.max(0, params.minimumMonthlySavingMinor);
+  } else {
     averageMonthlyPotGrowthMinor = toSafeInteger(
-      divideRoundHalfAwayFromZero(contributionSum, BigInt(params.periodCount)),
+      divideRoundHalfAwayFromZero(netGrowthSum, BigInt(params.periodCount)),
       "Average monthly pot growth",
     );
   }
@@ -271,20 +677,22 @@ export function computePotAndGoalMetrics(params: {
   if (!params.goal) {
     return {
       potBalanceMinor,
+      investedTotalMinor,
       averageMonthlyPotGrowthMinor,
       goalProjection: null,
     };
   }
 
   const target = BigInt(params.goal.targetAmountMinor);
-  const effectivePot = potSum > BigInt(0) ? potSum : BigInt(0);
-  const remaining = target > effectivePot ? target - effectivePot : BigInt(0);
+  const effectiveProgress = progressSum > BigInt(0) ? progressSum : BigInt(0);
+  const remaining =
+    target > effectiveProgress ? target - effectiveProgress : BigInt(0);
   const remainingMinor = toSafeInteger(remaining, "Goal remaining");
 
   let progressPercent = 100;
   if (target > BigInt(0)) {
     const rawPct = toSafeInteger(
-      divideRoundHalfAwayFromZero(effectivePot * BigInt(100), target),
+      divideRoundHalfAwayFromZero(effectiveProgress * BigInt(100), target),
       "Goal progress",
     );
     progressPercent = Math.max(0, Math.min(100, rawPct));
@@ -311,12 +719,15 @@ export function computePotAndGoalMetrics(params: {
 
   return {
     potBalanceMinor,
+    investedTotalMinor,
     averageMonthlyPotGrowthMinor,
     goalProjection: {
       name: params.goal.name,
       targetAmountMinor: params.goal.targetAmountMinor,
       targetDate: params.goal.targetDate,
       potBalanceMinor,
+      investedTotalMinor,
+      progressMinor,
       remainingMinor,
       progressPercent,
       projectedFinishDate,
@@ -357,20 +768,21 @@ export interface AffordCheckResult {
  * Afford check per spec:
  *   projectedLowest = safeToSpend - amount - dailySpend * daysLeft
  *   safe if projectedLowest >= 0; tight if safeToSpend - amount >= 0; else short.
- * When `usualDailySpendMinor` is unknown (null), uses `max(0, perDayMinor)`.
+ * `daysLeft` is clamped at >= 0 so on salary day (daysLeft = 0) the horizon is 0 days.
+ * When `usualDailySpendMinor` is unknown (null), uses `max(0, perDayMinor ?? 0)`.
  */
 export function computeAffordCheck(params: {
   amountMinor: number;
   safeToSpendMinor: number;
-  perDayMinor: number;
+  perDayMinor: number | null;
   daysLeft: number;
   usualDailySpendMinor: number | null;
 }): AffordCheckResult {
-  const days = Math.max(1, params.daysLeft);
+  const days = Math.max(0, params.daysLeft);
   const dailySpendUsedMinor =
     params.usualDailySpendMinor !== null
       ? Math.max(0, params.usualDailySpendMinor)
-      : Math.max(0, params.perDayMinor);
+      : Math.max(0, params.perDayMinor ?? 0);
 
   const afterPurchase =
     BigInt(params.safeToSpendMinor) - BigInt(params.amountMinor);
@@ -412,6 +824,75 @@ export interface CatchUpAccountAdjustment {
   accountId: string;
   /** Non-zero adjustment amountMinor to record as an Untracked `adjustment` transaction. */
   adjustmentAmountMinor: number;
+}
+
+/**
+ * Returns the spending gap (as a non-negative BigInt) for an account during catch-up:
+ * - Non-credit: max(0, calculated - entered) (balance went down = spending)
+ * - Credit: max(0, entered - calculated) (owed went up = spending)
+ */
+export function computeCatchUpSpendingGap(
+  type: AccountType,
+  calculatedBalanceMinor: number,
+  enteredBalanceMinor: number,
+): bigint {
+  const diff =
+    type === "credit"
+      ? BigInt(enteredBalanceMinor) - BigInt(calculatedBalanceMinor)
+      : BigInt(calculatedBalanceMinor) - BigInt(enteredBalanceMinor);
+  return diff > BigInt(0) ? diff : BigInt(0);
+}
+
+/**
+ * Validates that named spends belong to accounts in `accounts` and that the
+ * sum of named spends per account does not exceed that account's spending gap.
+ */
+export function validateCatchUpNamedSpends(
+  accounts: readonly CatchUpAccountInput[],
+  namedSpends: readonly CatchUpNamedSpendInput[],
+):
+  | { ok: true }
+  | {
+      ok: false;
+      code: "SPEND_ACCOUNT_NOT_IN_LIST" | "NAMED_SPEND_EXCEEDS_GAP";
+      accountId: string;
+    } {
+  const accountMap = new Map(accounts.map((a) => [a.accountId, a]));
+  const spendsByAccount = new Map<string, bigint>();
+
+  for (const spend of namedSpends) {
+    if (spend.amountMinor <= 0) continue;
+    if (!accountMap.has(spend.accountId)) {
+      return {
+        ok: false,
+        code: "SPEND_ACCOUNT_NOT_IN_LIST",
+        accountId: spend.accountId,
+      };
+    }
+    spendsByAccount.set(
+      spend.accountId,
+      (spendsByAccount.get(spend.accountId) ?? BigInt(0)) +
+        BigInt(spend.amountMinor),
+    );
+  }
+
+  for (const [accountId, namedTotal] of spendsByAccount.entries()) {
+    const acc = accountMap.get(accountId)!;
+    const gap = computeCatchUpSpendingGap(
+      acc.type,
+      acc.calculatedBalanceMinor,
+      acc.enteredBalanceMinor,
+    );
+    if (namedTotal > gap) {
+      return {
+        ok: false,
+        code: "NAMED_SPEND_EXCEEDS_GAP",
+        accountId,
+      };
+    }
+  }
+
+  return { ok: true };
 }
 
 /**

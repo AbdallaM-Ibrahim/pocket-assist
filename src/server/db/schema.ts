@@ -105,6 +105,9 @@ export const userSettings = pgTable("user_settings", {
     .notNull()
     .default(0),
   lastCatchUpAt: timestamp("last_catch_up_at", { withTimezone: true }),
+  onboardingCompletedAt: timestamp("onboarding_completed_at", {
+    withTimezone: true,
+  }),
   createdAt: timestamp("created_at").defaultNow().notNull(),
   updatedAt: timestamp("updated_at")
     .defaultNow()
@@ -333,6 +336,18 @@ export const period = pgTable(
     sweptMinor: bigint("swept_minor", { mode: "number" })
       .notNull()
       .default(0),
+    safeToSpendAfterMinor: bigint("safe_to_spend_after_minor", {
+      mode: "number",
+    })
+      .notNull()
+      .default(0),
+    sweepSkippedIncomplete: boolean("sweep_skipped_incomplete")
+      .notNull()
+      .default(false),
+    missingRatePairs: text("missing_rate_pairs")
+      .array()
+      .notNull()
+      .default(sql`ARRAY[]::text[]`),
     createdAt: timestamp("created_at").defaultNow().notNull(),
     updatedAt: timestamp("updated_at")
       .defaultNow()
@@ -359,7 +374,7 @@ export const potEntry = pgTable(
       .notNull()
       .references(() => user.id, { onDelete: "cascade" }),
     kind: text("kind", {
-      enum: ["floor", "sweep", "manual", "withdraw"],
+      enum: ["floor", "sweep", "manual", "withdraw", "invest"],
     }).notNull(),
     amountMinor: bigint("amount_minor", { mode: "number" }).notNull(),
     occurredOn: date("occurred_on", { mode: "string" }).notNull(),

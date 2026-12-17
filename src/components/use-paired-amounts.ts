@@ -311,25 +311,37 @@ export function usePairedAmounts({
   );
 
   /**
-   * Call whenever the counter account changes: resets `counterEdited`, clears
-   * the old counter amount, and recomputes from the preserved base amount!
+   * Call whenever the source or counter account changes: resets `counterEdited`,
+   * clears the old counter amount, and recomputes using the NEW base and counter
+   * accounts (U1).
    */
   const resetForCounterAccount = useCallback(
-    (nextCounterAcc: AccountRateContext | null) => {
+    (
+      nextCounterAcc: AccountRateContext | null,
+      nextBaseAcc?: AccountRateContext | null,
+    ) => {
       setCounterEdited(false);
+      const effectiveBaseAcc =
+        nextBaseAcc !== undefined ? nextBaseAcc : baseAccount;
+      const effectiveBaseCurrency =
+        effectiveBaseAcc?.currency ?? baseCurrency;
+
       if (!nextCounterAcc) {
         setCounterInput("");
         return;
       }
-      if (nextCounterAcc.currency === baseCurrency) {
+      if (nextCounterAcc.currency === effectiveBaseCurrency) {
         setCounterInput(baseInput);
         return;
       }
-      const baseMinor = parseDecimalToMinorUnits(baseInput, baseCurrency);
+      const baseMinor = parseDecimalToMinorUnits(
+        baseInput,
+        effectiveBaseCurrency,
+      );
       const nextRate = resolveFor(
-        baseCurrency,
+        effectiveBaseCurrency,
         nextCounterAcc.currency,
-        baseAccount,
+        effectiveBaseAcc,
         nextCounterAcc,
         rates,
       );
@@ -337,7 +349,7 @@ export function usePairedAmounts({
         try {
           const converted = computePairedCounterAmountMinor({
             amountMinor: baseMinor,
-            baseCurrency,
+            baseCurrency: effectiveBaseCurrency,
             accountCurrency: nextCounterAcc.currency,
             baseToAccountRate: nextRate.rate,
             direction: "baseToAccount",

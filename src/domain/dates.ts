@@ -4,20 +4,39 @@ export const DEFAULT_TIMEZONE = "Africa/Cairo";
 export const MIN_BOUNDED_YEAR = 2000;
 export const MAX_BOUNDED_YEAR = 2100;
 
+let supportedTimeZonesCache: ReadonlySet<string> | null = null;
+
+function getSupportedTimeZones(): ReadonlySet<string> {
+  if (!supportedTimeZonesCache) {
+    supportedTimeZonesCache = new Set(Intl.supportedValuesOf("timeZone"));
+  }
+  return supportedTimeZonesCache;
+}
+
 /**
- * Resolves any timezone accepted by the runtime's Intl.DateTimeFormat to its
- * canonical IANA name, or returns null if invalid.
+ * Resolves an IANA timezone name accepted by the runtime's Intl API to its
+ * canonical IANA name, or returns null if invalid or a raw UTC offset (e.g. "+02:00").
  */
 export function canonicalizeTimeZone(tz: string): string | null {
   const trimmed = tz.trim();
   if (trimmed.length === 0 || trimmed.length > 100 || trimmed.includes("\0")) {
     return null;
   }
+  // Reject raw UTC offsets such as "+02:00", "-0500", "GMT+2", "UTC+02:00".
+  if (/^[+-]/.test(trimmed) || /^(?:GMT|UTC)[+-]/i.test(trimmed)) {
+    return null;
+  }
   try {
     const resolved = new Intl.DateTimeFormat("en-US", {
       timeZone: trimmed,
     }).resolvedOptions().timeZone;
-    return resolved || null;
+    if (!resolved) {
+      return null;
+    }
+    if (resolved === "UTC" || getSupportedTimeZones().has(resolved)) {
+      return resolved;
+    }
+    return null;
   } catch {
     return null;
   }

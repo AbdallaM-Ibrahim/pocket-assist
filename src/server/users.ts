@@ -11,6 +11,9 @@ import {
 import { db } from "./db";
 import {
   financialAccount,
+  goal,
+  period,
+  potEntry,
   recurringItem,
   transaction,
   userSettings,
@@ -149,6 +152,34 @@ export async function getLockedCurrenciesForUser(
   return locked;
 }
 
+/**
+ * Returns true if the user already has any pot entry, period, or goal,
+ * which locks the home currency from being changed (N1).
+ */
+export async function isHomeCurrencyLocked(
+  userId: string,
+  conn: DbOrTx = db,
+): Promise<boolean> {
+  const [potRows, periodRows, goalRows] = await Promise.all([
+    conn
+      .select({ id: potEntry.id })
+      .from(potEntry)
+      .where(eq(potEntry.userId, userId))
+      .limit(1),
+    conn
+      .select({ id: period.id })
+      .from(period)
+      .where(eq(period.userId, userId))
+      .limit(1),
+    conn
+      .select({ userId: goal.userId })
+      .from(goal)
+      .where(eq(goal.userId, userId))
+      .limit(1),
+  ]);
+  return potRows.length > 0 || periodRows.length > 0 || goalRows.length > 0;
+}
+
 export async function updateUserSettings(
   userId: string,
   patch: UserSettingsPatch,
@@ -166,6 +197,16 @@ export async function updateUserSettings(
     const homeCurrencyChanged =
       patch.homeCurrency !== undefined &&
       patch.homeCurrency !== existing.homeCurrency;
+
+    if (homeCurrencyChanged && (await isHomeCurrencyLocked(userId, tx))) {
+      return {
+        ok: false as const,
+        status: 409,
+        code: "HOME_CURRENCY_LOCKED",
+        error:
+          "Home currency cannot be changed once a savings pot entry, period, or goal exists",
+      };
+    }
 
     const updates: Partial<typeof userSettings.$inferInsert> = {};
     if (patch.homeCurrency !== undefined) {

@@ -128,7 +128,11 @@ It is balance-based, so catch-up corrects it automatically.
 
 ### Savings pot and goal
 - The pot is virtual (money stays in the bank account) with a ledger of entries:
-  `floor`, `sweep`, `manual`, `withdraw`.
+  `floor`, `sweep`, `manual`, `withdraw`, `invest`.
+- `invest` means the saved cash was turned into an asset (for example gold): it leaves the pot, so
+  that cash is no longer reserved, but it still counts toward the goal at its purchase cost.
+  Goal progress = pot balance + invested total. `withdraw` means the money was taken back for
+  spending and reduces progress.
 - One goal in v1: name, target amount, target date. Progress = pot balance. Shows projected finish
   date at the average pot growth, and on-track / behind.
 - Home shows a thin goal strip.
@@ -203,6 +207,17 @@ a few days before due; weekly recap.
   item's current next-due date, checked under a row lock; a stale sheet gets 409.
 - **Home currency change** clears account custom rates (they are quoted against the old home
   currency) and tells the user.
+- **Plan integrity:** the pot can never go below zero. Automatic pot entries (floor, sweep) change
+  only through their period. The salary transaction that started a period cannot be deleted on its
+  own. Archived accounts accept no new postings. Home currency cannot change once a pot, goal or
+  period exists. Onboarding runs once.
+- **Incomplete numbers:** when an exchange rate needed for safe-to-spend is missing, the result is
+  marked incomplete and shown as such; the afford check gives no verdict and payday skips the sweep.
+- **Reserves:** a subscription renewing before the next salary is reserved in full; every unpaid
+  occurrence of a bill before the next salary is reserved; a wallet that is itself counted as
+  spendable does not reduce its bill's reserve.
+- **Quick-entry preview** comes from the server as a dry run of the entry, so the warning matches
+  the ledger for every kind of entry.
 - **Periods:** a period starts when the item marked as salary is confirmed as received. The first
   period has no sweep (existing cash is not swept into savings); later ones sweep the leftover.
 - **Limits:** any single amount is at most 10^13 minor units; sums use exact integer arithmetic.

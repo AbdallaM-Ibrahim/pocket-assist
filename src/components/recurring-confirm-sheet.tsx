@@ -182,7 +182,16 @@ function ConfirmSheetForm({
       );
 
       if (res.status === 409) {
-        setError(t("staleOccurrenceError"));
+        const data = (await res.json().catch(() => null)) as {
+          code?: string;
+        } | null;
+        if (data?.code === "ITEM_INACTIVE") {
+          setError(t("itemInactiveError"));
+        } else if (data?.code === "PERIOD_START_BEFORE_CURRENT") {
+          setError(t("periodStartBeforeCurrentError"));
+        } else {
+          setError(t("staleOccurrenceError"));
+        }
         notifyDataChanged();
         onCompleted?.();
         router.refresh();
@@ -226,7 +235,16 @@ function ConfirmSheetForm({
         },
       );
       if (res.status === 409) {
-        setError(t("staleOccurrenceError"));
+        const data = (await res.json().catch(() => null)) as {
+          code?: string;
+        } | null;
+        if (data?.code === "ITEM_INACTIVE") {
+          setError(t("itemInactiveError"));
+        } else if (data?.code === "PERIOD_START_BEFORE_CURRENT") {
+          setError(t("periodStartBeforeCurrentError"));
+        } else {
+          setError(t("staleOccurrenceError"));
+        }
         notifyDataChanged();
         onCompleted?.();
         router.refresh();
