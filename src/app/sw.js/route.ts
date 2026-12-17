@@ -102,6 +102,175 @@ self.addEventListener("fetch", (event) => {
     );
   }
 });
+
+function resolveSafeSameOriginUrl(rawUrl) {
+  const fallback = new URL("/", self.location.origin).href;
+  if (typeof rawUrl !== "string") return fallback;
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return fallback;
+  try {
+    const resolved = new URL(trimmed, self.location.origin);
+    if (resolved.origin !== self.location.origin) {
+      return fallback;
+    }
+    return resolved.href;
+  } catch {
+    return fallback;
+  }
+}
+
+async function openOrFocusAppUrl(rawUrl) {
+  const targetUrl = resolveSafeSameOriginUrl(rawUrl);
+
+  const clientList = await self.clients.matchAll({
+    type: "window",
+    includeUncontrolled: true,
+  });
+
+  for (const client of clientList) {
+    try {
+      const clientUrl = new URL(client.url);
+      if (clientUrl.origin === self.location.origin) {
+        if ("navigate" in client && typeof client.navigate === "function") {
+          await client.navigate(targetUrl).catch(() => {});
+        }
+        if ("focus" in client && typeof client.focus === "function") {
+          return client.focus();
+        }
+        return client;
+      }
+    } catch {
+      // Ignore malformed client URLs
+    }
+  }
+
+  return self.clients.openWindow(targetUrl);
+}
+
+self.addEventListener("push", (event) => {
+  let payload = null;
+  if (event.data) {
+    try {
+      payload = event.data.json();
+    } catch {
+      const text = event.data.text();
+      if (text) {
+        payload = { title: "Pocket Assist", body: text };
+      }
+    }
+  }
+
+  const title =
+    payload && typeof payload.title === "string" && payload.title.trim()
+      ? payload.title
+      : "Pocket Assist";
+  const body =
+    payload && typeof payload.body === "string" ? payload.body : "";
+  const tag =
+    payload && typeof payload.tag === "string" && payload.tag.trim()
+      ? payload.tag
+      : "pocket-assist";
+  const url = resolveSafeSameOriginUrl(payload?.url);
+  const kind =
+    payload && typeof payload.kind === "string" ? payload.kind : "general";
+  const dateIso =
+    payload && typeof payload.dateIso === "string" ? payload.dateIso : null;
+  const userId =
+    payload && typeof payload.userId === "string" && payload.userId.trim()
+      ? payload.userId.trim()
+      : null;
+  const actions = Array.isArray(payload?.actions)
+    ? payload.actions
+        .filter(
+          (a) =>
+            a &&
+            typeof a.action === "string" &&
+            typeof a.title === "string",
+        )
+        .slice(0, 2)
+    : [];
+
+  const options = {
+    body,
+    tag,
+    icon: "/icon-192.png",
+    badge: "/icon-192.png",
+    data: { url, kind, dateIso, userId },
+  };
+  if (actions.length > 0) {
+    options.actions = actions;
+  }
+
+  event.waitUntil(self.registration.showNotification(title, options));
+});
+
+self.addEventListener("notificationclick", (event) => {
+  event.notification.close();
+
+  const data = event.notification.data || {};
+  const action = event.action || "";
+
+  if (action === "nothing_today") {
+    const intendedUserId =
+      typeof data.userId === "string" && data.userId.trim()
+        ? data.userId.trim()
+        : null;
+    const bodyObj =
+      typeof data.dateIso === "string" && data.dateIso
+        ? { occurredOn: data.dateIso }
+        : {};
+    const fallbackPath =
+      typeof data.dateIso === "string" && data.dateIso
+        ? "/check-in?date=" + encodeURIComponent(data.dateIso)
+        : "/check-in";
+
+    event.waitUntil(
+      (async () => {
+        try {
+          if (!intendedUserId) {
+            return await openOrFocusAppUrl(fallbackPath);
+          }
+          const meRes = await fetch("/api/v1/me", {
+            method: "GET",
+            credentials: "same-origin",
+            cache: "no-store",
+          });
+          if (!meRes.ok) {
+            return await openOrFocusAppUrl(fallbackPath);
+          }
+          const meData = await meRes.json().catch(() => null);
+          if (!meData?.user?.id || meData.user.id !== intendedUserId) {
+            return await openOrFocusAppUrl(fallbackPath);
+          }
+
+          const res = await fetch("/api/v1/check-ins", {
+            method: "POST",
+            credentials: "same-origin",
+            headers: {
+              "Content-Type": "application/json",
+              "x-expected-user-id": intendedUserId,
+            },
+            body: JSON.stringify(bodyObj),
+          });
+          if (!res.ok) {
+            return await openOrFocusAppUrl(fallbackPath);
+          }
+          return undefined;
+        } catch {
+          return await openOrFocusAppUrl(fallbackPath);
+        }
+      })(),
+    );
+    return;
+  }
+
+  const targetUrl =
+    action === "add_spending"
+      ? "/?quickEntry=1"
+      : resolveSafeSameOriginUrl(data.url);
+
+  event.waitUntil(openOrFocusAppUrl(targetUrl));
+});
 `;
 }
 

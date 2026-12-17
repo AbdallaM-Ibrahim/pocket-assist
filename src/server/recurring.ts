@@ -136,6 +136,7 @@ export async function listRecurringItems(
     preloadedAccounts?: readonly AccountWithComputed[];
     conn?: DbOrTx;
     cacheOnlyRates?: boolean;
+    now?: Date;
   },
 ): Promise<{
   items: RecurringItemWithDetails[];
@@ -162,6 +163,7 @@ export async function listRecurringItems(
           activeCurrencies: options?.activeCurrencies,
           conn,
           cacheOnlyRates,
+          now: options?.now,
         }),
     conn
       .select({ id: category.id, name: category.name })
@@ -319,7 +321,7 @@ export async function listRecurringItems(
     }
   }
 
-  const todayIso = getTodayInTimeZone(options?.timeZone);
+  const todayIso = getTodayInTimeZone(options?.timeZone, options?.now);
 
   // First pass: compute expectedAmountMinor, homeAmountMinor, expectedAccountAmountMinor, subscriptionMetrics.
   const preliminary = rows.map((row) => {
@@ -1288,10 +1290,11 @@ export async function listUpcoming(
     preloadedRecurring?: readonly RecurringItemWithDetails[];
     conn?: DbOrTx;
     cacheOnlyRates?: boolean;
+    now?: Date;
   },
 ): Promise<{ todayIso: string; items: UpcomingItem[] }> {
   const windowDays = Math.min(Math.max(options?.days ?? 30, 1), 365);
-  const todayIso = getTodayInTimeZone(options?.timeZone);
+  const todayIso = getTodayInTimeZone(options?.timeZone, options?.now);
 
   const accountsResult = options?.preloadedAccounts
     ? { accounts: options.preloadedAccounts.filter((a) => !a.archived) }
@@ -1301,6 +1304,7 @@ export async function listUpcoming(
         activeCurrencies: options?.activeCurrencies,
         conn: options?.conn,
         cacheOnlyRates: options?.cacheOnlyRates,
+        now: options?.now,
       });
 
   const { items: recurringList } = options?.preloadedRecurring
@@ -1311,6 +1315,7 @@ export async function listUpcoming(
         preloadedAccounts: accountsResult.accounts,
         conn: options?.conn,
         cacheOnlyRates: options?.cacheOnlyRates,
+        now: options?.now,
       });
 
   const creditStatements: {

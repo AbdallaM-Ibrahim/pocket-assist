@@ -13,6 +13,7 @@ import type {
   StreakSummary,
   WeeklyRecapSummary,
 } from "@/domain/insights";
+import type { NotificationSettings } from "@/domain/notifications";
 import type {
   GoalProjection,
   LateSalaryState,
@@ -222,10 +223,35 @@ export interface ApiCelebrationsState {
   lastCelebratedStreakMilestone: number;
 }
 
+export interface ApiHomeCheckInState {
+  todayIso: string;
+  hasTransactionToday: boolean;
+  hasCheckInToday: boolean;
+  showEveningPrompt: boolean;
+}
+
 export interface ApiHomeRetentionData {
   weeklyRecap: WeeklyRecapSummary;
   streak: StreakSummary;
   celebrations: ApiCelebrationsState;
+  checkIn: ApiHomeCheckInState;
+}
+
+export interface ApiPushDevice {
+  id: string;
+  endpoint: string;
+  userAgentLabel: string;
+  createdAt: string;
+  lastSuccessAt: string | null;
+  failureCount: number;
+}
+
+export interface ApiNotificationState {
+  configured: boolean;
+  vapidPublicKey: string | null;
+  effectiveTimezone: string;
+  settings: NotificationSettings;
+  devices: ApiPushDevice[];
 }
 
 export interface ApiInsightsData {

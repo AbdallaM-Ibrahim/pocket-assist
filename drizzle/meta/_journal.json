@@ -50,6 +50,20 @@
       "when": 1797502693648,
       "tag": "0006_amusing_grandmaster",
       "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "7",
+      "when": 1797517632105,
+      "tag": "0007_abandoned_ezekiel",
+      "breakpoints": true
+    },
+    {
+      "idx": 8,
+      "version": "7",
+      "when": 1797518985707,
+      "tag": "0008_secret_penance",
+      "breakpoints": true
     }
   ]
 }

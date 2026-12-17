@@ -14,10 +14,18 @@ import {
   Plus,
 } from "lucide-react";
 import Link from "next/link";
-import { usePathname } from "next/navigation";
+import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import { useTranslations } from "next-intl";
-import { useCallback, useRef, useState, type ReactNode } from "react";
+import {
+  Suspense,
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
 import { Button } from "@/components/ui/button";
+import { syncBrowserPushSubscriptionSilently } from "@/lib/push-client";
 import { cn } from "@/lib/utils";
 import { useHideAmounts } from "./hide-amounts-provider";
 import { useOfflineQueue } from "./offline-provider";
@@ -30,6 +38,25 @@ const NAV_ITEMS = [
   { href: "/insights", key: "insights", icon: BarChart3 },
   { href: "/more", key: "more", icon: MoreHorizontal },
 ] as const;
+
+function QuickEntryDeepLink({ onOpen }: { onOpen: () => void }) {
+  const pathname = usePathname();
+  const router = useRouter();
+  const searchParams = useSearchParams();
+
+  useEffect(() => {
+    if (searchParams.get("quickEntry") !== "1") return;
+    onOpen();
+    const nextParams = new URLSearchParams(searchParams.toString());
+    nextParams.delete("quickEntry");
+    const nextQuery = nextParams.toString();
+    router.replace(nextQuery ? `${pathname}?${nextQuery}` : pathname, {
+      scroll: false,
+    });
+  }, [searchParams, pathname, router, onOpen]);
+
+  return null;
+}
 
 export function AppShell({
   children,
@@ -48,6 +75,15 @@ export function AppShell({
   const [quickEntryOpen, setQuickEntryOpen] = useState(false);
   const [liveAnnouncement, setLiveAnnouncement] = useState("");
   const clearTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const openQuickEntry = useCallback(() => {
+    setQuickEntryOpen(true);
+  }, []);
+
+  // C7: Silently register a rotated browser push subscription if permission is granted.
+  useEffect(() => {
+    void syncBrowserPushSubscriptionSilently();
+  }, []);
 
   const announcePolite = useCallback((message: string) => {
     setLiveAnnouncement("");
@@ -229,6 +265,10 @@ export function AppShell({
           })}
         </ul>
       </nav>
+
+      <Suspense fallback={null}>
+        <QuickEntryDeepLink onOpen={openQuickEntry} />
+      </Suspense>
 
       <QuickEntrySheet
         open={quickEntryOpen}

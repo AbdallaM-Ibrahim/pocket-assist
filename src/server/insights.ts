@@ -2,6 +2,7 @@ import { and, asc, desc, eq, gte, isNull, lte, sql } from "drizzle-orm";
 import {
   addCalendarDays,
   getIsoWeekBounds,
+  getLocalDateTimeInTimeZone,
   getTodayInTimeZone,
   toLocalIsoDateInTimeZone,
 } from "@/domain/dates";
@@ -29,6 +30,7 @@ import {
   type StreakSummary,
   type WeeklyRecapSummary,
 } from "@/domain/insights";
+import { shouldShowEveningCheckInPrompt } from "@/domain/notifications";
 import { computePotAndGoalMetrics, type GoalProjection } from "@/domain/plan";
 import {
   getUserCurrenciesNeedingDailyRates,
@@ -38,6 +40,7 @@ import { listCategories } from "./categories";
 import { db } from "./db";
 import {
   catchUp,
+  dailyCheckIn,
   financialAccount,
   goal,
   period,
@@ -69,10 +72,18 @@ export interface InsightsData {
   celebrations: CelebrationsState;
 }
 
+export interface HomeCheckInState {
+  todayIso: string;
+  hasTransactionToday: boolean;
+  hasCheckInToday: boolean;
+  showEveningPrompt: boolean;
+}
+
 export interface HomeRetentionData {
   weeklyRecap: WeeklyRecapSummary;
   streak: StreakSummary;
   celebrations: CelebrationsState;
+  checkIn: HomeCheckInState;
 }
 
 export async function getInsightsData(userId: string): Promise<InsightsData> {
@@ -96,6 +107,7 @@ export async function getInsightsData(userId: string): Promise<InsightsData> {
         accountsResult,
         txRows,
         catchUpRows,
+        checkInRows,
         periodRows,
         potRows,
         goalRows,
@@ -128,6 +140,10 @@ export async function getInsightsData(userId: string): Promise<InsightsData> {
           .select({ occurredOn: catchUp.occurredOn })
           .from(catchUp)
           .where(eq(catchUp.userId, userId)),
+        tx
+          .select({ occurredOn: dailyCheckIn.occurredOn })
+          .from(dailyCheckIn)
+          .where(eq(dailyCheckIn.userId, userId)),
         tx
           .select({
             id: period.id,
@@ -304,6 +320,9 @@ export async function getInsightsData(userId: string): Promise<InsightsData> {
       for (const row of catchUpRows) {
         activityDates.push(row.occurredOn);
       }
+      for (const row of checkInRows) {
+        activityDates.push(row.occurredOn);
+      }
 
       const streak = computeStreak({ activityDates, todayIso });
 
@@ -369,7 +388,8 @@ export async function getHomeRetentionData(
 ): Promise<HomeRetentionData> {
   const settings = await getOrCreateUserSettings(userId);
   const homeCurrency = settings.homeCurrency;
-  const todayIso = getTodayInTimeZone(settings.timezone);
+  const localNow = getLocalDateTimeInTimeZone(new Date(), settings.timezone);
+  const todayIso = localNow.dateIso;
   const bounds = getIsoWeekBounds(todayIso);
   const recapFromIso = addCalendarDays(bounds.mondayIso, -7);
 
@@ -382,6 +402,7 @@ export async function getHomeRetentionData(
         recapTxRows,
         txActivityDateRows,
         catchUpDateRows,
+        checkInDateRows,
         periodCountRows,
         potRows,
         goalRows,
@@ -433,6 +454,15 @@ export async function getHomeRetentionData(
             and(
               eq(catchUp.userId, userId),
               lte(catchUp.occurredOn, todayIso),
+            ),
+          ),
+        tx
+          .selectDistinct({ occurredOn: dailyCheckIn.occurredOn })
+          .from(dailyCheckIn)
+          .where(
+            and(
+              eq(dailyCheckIn.userId, userId),
+              lte(dailyCheckIn.occurredOn, todayIso),
             ),
           ),
         tx
@@ -542,10 +572,29 @@ export async function getHomeRetentionData(
         });
 
       const activityDates: string[] = [];
-      for (const r of txActivityDateRows) activityDates.push(r.occurredOn);
+      let hasTransactionToday = false;
+      let hasCheckInToday = false;
+      for (const r of txActivityDateRows) {
+        activityDates.push(r.occurredOn);
+        if (r.occurredOn === todayIso) hasTransactionToday = true;
+      }
       for (const r of catchUpDateRows) activityDates.push(r.occurredOn);
+      for (const r of checkInDateRows) {
+        activityDates.push(r.occurredOn);
+        if (r.occurredOn === todayIso) hasCheckInToday = true;
+      }
 
       const streak = computeStreak({ activityDates, todayIso });
+
+      // A check-in for a day is removed from consideration (not from the table)
+      // if a transaction is later recorded on that day.
+      const effectiveCheckInToday = hasCheckInToday && !hasTransactionToday;
+      const showEveningPrompt = shouldShowEveningCheckInPrompt({
+        localMinutesOfDay: localNow.minutesOfDay,
+        notifyCheckInTime: settings.notifyCheckInTime,
+        hasTransactionToday,
+        hasCheckInToday: effectiveCheckInToday,
+      });
 
       const weeklyRecap = computeWeeklyRecap({
         transactions: domainRecapTxs,
@@ -582,6 +631,12 @@ export async function getHomeRetentionData(
           pendingStreakMilestone,
           lastCelebratedGoalMilestone: settings.lastCelebratedGoalMilestone,
           lastCelebratedStreakMilestone: settings.lastCelebratedStreakMilestone,
+        },
+        checkIn: {
+          todayIso,
+          hasTransactionToday,
+          hasCheckInToday: effectiveCheckInToday,
+          showEveningPrompt,
         },
       };
     },

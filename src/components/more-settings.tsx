@@ -16,6 +16,11 @@ import {
 import { useOfflineQueue } from "@/components/offline-provider";
 import { authClient } from "@/lib/auth-client";
 import { broadcastSessionEvent } from "@/lib/offline-store";
+import {
+  detachCurrentDeviceBeforeSignOut,
+  finalizeDeviceAfterSignOut,
+  restoreDeviceAfterFailedSignOut,
+} from "@/lib/push-client";
 
 const emptySubscribe = () => () => {};
 
@@ -50,13 +55,21 @@ export function MoreSettings({
       return;
     }
     setSigningOut(true);
+    let deviceSnapshot: Awaited<
+      ReturnType<typeof detachCurrentDeviceBeforeSignOut>
+    > = null;
     try {
-      // O4: Sign out first; if sign-out fails nothing is deleted.
+      // S7: Remove this device on the server while session is still active;
+      // keep local browser subscription intact until sign-out succeeds.
+      deviceSnapshot = await detachCurrentDeviceBeforeSignOut();
       const result = await authClient.signOut();
       if (result?.error) {
+        await restoreDeviceAfterFailedSignOut(deviceSnapshot);
         setSignOutError(t("signOutError"));
         return;
       }
+      // S7 & S4: Local browser unsubscribe and closing notifications happen only after sign-out succeeds.
+      await finalizeDeviceAfterSignOut(deviceSnapshot);
       broadcastSessionEvent({ type: "sign_out", userId: null });
       // O4: Clear local cache and queue only after sign-out succeeds; surface cleanup failures.
       try {
@@ -68,6 +81,7 @@ export function MoreSettings({
       router.replace("/sign-in");
       router.refresh();
     } catch {
+      await restoreDeviceAfterFailedSignOut(deviceSnapshot);
       setSignOutError(t("signOutError"));
     } finally {
       setSigningOut(false);

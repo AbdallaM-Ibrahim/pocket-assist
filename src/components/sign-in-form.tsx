@@ -12,11 +12,19 @@ import {
   CardTitle,
 } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
+import { sanitizeReturnPath } from "@/domain/notifications";
 import { authClient } from "@/lib/auth-client";
 
-export function SignInForm({ googleEnabled }: { googleEnabled: boolean }) {
+export function SignInForm({
+  googleEnabled,
+  returnPath,
+}: {
+  googleEnabled: boolean;
+  returnPath?: string | null;
+}) {
   const router = useRouter();
   const t = useTranslations("auth");
+  const safeNext = sanitizeReturnPath(returnPath) ?? "/";
 
   const [step, setStep] = useState<"email" | "otp">("email");
   const [email, setEmail] = useState("");
@@ -89,7 +97,7 @@ export function SignInForm({ googleEnabled }: { googleEnabled: boolean }) {
         return;
       }
 
-      router.replace("/");
+      router.replace(safeNext);
       router.refresh();
     } catch {
       setError(t("errorGeneric"));
@@ -104,7 +112,7 @@ export function SignInForm({ googleEnabled }: { googleEnabled: boolean }) {
     try {
       const { error: authError } = await authClient.signIn.social({
         provider: "google",
-        callbackURL: "/",
+        callbackURL: safeNext,
       });
       if (authError) {
         setError(mapAuthError(authError, "google"));

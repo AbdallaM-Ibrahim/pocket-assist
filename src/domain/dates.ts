@@ -238,6 +238,175 @@ export function getTodayInTimeZone(
   return toLocalIsoDateInTimeZone(now, timeZone);
 }
 
+export interface LocalDateTime {
+  dateIso: string;
+  hour: number;
+  minute: number;
+  minutesOfDay: number;
+  /** 1 = Monday .. 7 = Sunday */
+  isoWeekday: number;
+  weekKey: string;
+  /** Original UTC instant this local date/time was computed from. */
+  instant: Date;
+  /** Effective canonical IANA timezone used. */
+  timeZone: string;
+}
+
+function getTimeZoneOffsetMs(instantMs: number, timeZone: string): number {
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hourCycle: "h23",
+  }).formatToParts(new Date(instantMs));
+
+  let year = 0;
+  let month = 0;
+  let day = 0;
+  let hour = 0;
+  let minute = 0;
+  let second = 0;
+  for (const part of parts) {
+    if (part.type === "year") year = Number(part.value);
+    else if (part.type === "month") month = Number(part.value);
+    else if (part.type === "day") day = Number(part.value);
+    else if (part.type === "hour") hour = Number(part.value);
+    else if (part.type === "minute") minute = Number(part.value);
+    else if (part.type === "second") second = Number(part.value);
+  }
+  if (hour === 24) hour = 0;
+  const asUtcMs = Date.UTC(year, month - 1, day, hour, minute, second);
+  return asUtcMs - instantMs;
+}
+
+/**
+ * Resolves a local wall-clock calendar date and minutes-since-midnight in an
+ * IANA timezone to a real UTC instant using compatible DST disambiguation:
+ * - For ambiguous (fall-back) times, returns the earlier occurrence.
+ * - For non-existent (spring-forward gap) times, shifts forward by the DST jump.
+ */
+export function resolveLocalDateTimeToInstant(
+  dateIso: string,
+  minutesOfDay: number,
+  timeZone?: string | null,
+): Date {
+  if (!isValidIsoDate(dateIso)) {
+    throw new RangeError(`Invalid ISO date: ${dateIso}`);
+  }
+  const tz =
+    (timeZone ? canonicalizeTimeZone(timeZone) : null) ?? DEFAULT_TIMEZONE;
+  const year = Number(dateIso.slice(0, 4));
+  const month = Number(dateIso.slice(5, 7));
+  const day = Number(dateIso.slice(8, 10));
+  const clampedMinutes = Math.max(0, Math.min(1439, Math.floor(minutesOfDay)));
+  const hour = Math.floor(clampedMinutes / 60);
+  const minute = clampedMinutes % 60;
+
+  const targetWallMs = Date.UTC(year, month - 1, day, hour, minute, 0, 0);
+
+  const offset1 = getTimeZoneOffsetMs(targetWallMs, tz);
+  const candidate1 = targetWallMs - offset1;
+  const offset2 = getTimeZoneOffsetMs(candidate1, tz);
+  const candidate2 = targetWallMs - offset2;
+
+  const matchesWall = (ms: number) =>
+    ms + getTimeZoneOffsetMs(ms, tz) === targetWallMs;
+
+  if (matchesWall(candidate2)) {
+    const oneHourEarlier = candidate2 - 3_600_000;
+    if (matchesWall(oneHourEarlier)) {
+      return new Date(oneHourEarlier);
+    }
+    return new Date(candidate2);
+  }
+
+  if (matchesWall(candidate1)) {
+    return new Date(candidate1);
+  }
+
+  const preGapOffset = getTimeZoneOffsetMs(candidate2 - 3_600_000, tz);
+  return new Date(targetWallMs - preGapOffset);
+}
+
+/**
+ * Resolves an instant into the local calendar date, 24-hour clock time (00:00..23:59),
+ * ISO weekday, and ISO week key in the given IANA timezone.
+ */
+export function getLocalDateTimeInTimeZone(
+  instant: Date,
+  timeZone?: string | null,
+): LocalDateTime {
+  const tz =
+    (timeZone ? canonicalizeTimeZone(timeZone) : null) ?? DEFAULT_TIMEZONE;
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone: tz,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    hourCycle: "h23",
+  }).formatToParts(instant);
+
+  let year = "";
+  let month = "";
+  let day = "";
+  let hourStr = "0";
+  let minuteStr = "0";
+  for (const part of parts) {
+    if (part.type === "year") year = part.value;
+    else if (part.type === "month") month = part.value;
+    else if (part.type === "day") day = part.value;
+    else if (part.type === "hour") hourStr = part.value;
+    else if (part.type === "minute") minuteStr = part.value;
+  }
+
+  const dateIso = `${year.padStart(4, "0")}-${month.padStart(2, "0")}-${day.padStart(2, "0")}`;
+  // Guard against any runtime returning "24" for midnight despite hourCycle: "h23".
+  const rawHour = Number(hourStr);
+  const hour = rawHour === 24 ? 0 : rawHour;
+  const minute = Number(minuteStr);
+  const bounds = getIsoWeekBounds(dateIso);
+
+  return {
+    dateIso,
+    hour,
+    minute,
+    minutesOfDay: hour * 60 + minute,
+    isoWeekday: bounds.isoWeekday,
+    weekKey: bounds.weekKey,
+    instant,
+    timeZone: tz,
+  };
+}
+
+/**
+ * Validates a 24-hour local time string in HH:MM format (00:00..23:59).
+ */
+export function isValidLocalTime(value: string): boolean {
+  return /^([01]\d|2[0-3]):([0-5]\d)$/.test(value);
+}
+
+/**
+ * Parses a valid HH:MM string into minutes since midnight (0..1439), or null if invalid.
+ */
+export function parseLocalTimeToMinutes(value: string): number | null {
+  if (!isValidLocalTime(value)) {
+    return null;
+  }
+  const hour = Number(value.slice(0, 2));
+  const minute = Number(value.slice(3, 5));
+  return hour * 60 + minute;
+}
+
+export const localTimeSchema = z
+  .string()
+  .refine(isValidLocalTime, "Invalid local time (expected HH:MM)");
+
 export interface IsoWeekBounds {
   weekKey: string;
   isoYear: number;

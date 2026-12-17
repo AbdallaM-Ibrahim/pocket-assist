@@ -198,6 +198,7 @@ export async function listAccountsWithBalances(
     activeCurrencies?: readonly string[];
     conn?: DbOrTx;
     cacheOnlyRates?: boolean;
+    now?: Date;
   },
 ): Promise<{
   accounts: AccountWithComputed[];
@@ -279,7 +280,7 @@ export async function listAccountsWithBalances(
     }),
   ]);
 
-  const todayIso = getTodayInTimeZone(options?.timeZone);
+  const todayIso = getTodayInTimeZone(options?.timeZone, options?.now);
   let totalNetHome = BigInt(0);
   const missingRateSet = new Set<string>();
 
@@ -355,7 +356,11 @@ export async function getAccountWithBalance(
   userId: string,
   accountId: string,
   homeCurrency: string,
-  options?: { timeZone?: string | null; activeCurrencies?: readonly string[] },
+  options?: {
+    timeZone?: string | null;
+    activeCurrencies?: readonly string[];
+    now?: Date;
+  },
 ): Promise<AccountWithComputed | null> {
   const [acc] = await db
     .select()
@@ -428,7 +433,7 @@ export async function getAccountWithBalance(
       )
     : null;
 
-  const todayIso = getTodayInTimeZone(options?.timeZone);
+  const todayIso = getTodayInTimeZone(options?.timeZone, options?.now);
   const creditSummary =
     acc.type === "credit"
       ? computeCreditSummary(

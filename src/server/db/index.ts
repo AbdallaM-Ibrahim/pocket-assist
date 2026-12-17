@@ -17,7 +17,7 @@ function createPool(): Pool {
   return new Pool({ connectionString });
 }
 
-function getPool(): Pool {
+export function getDbPool(): Pool {
   if (!globalForDb.pgPool) {
     globalForDb.pgPool = createPool();
   }
@@ -26,7 +26,7 @@ function getPool(): Pool {
 
 function getDb(): AppDb {
   if (!globalForDb.drizzleDb) {
-    globalForDb.drizzleDb = drizzle(getPool(), { schema });
+    globalForDb.drizzleDb = drizzle(getDbPool(), { schema });
   }
   return globalForDb.drizzleDb;
 }
