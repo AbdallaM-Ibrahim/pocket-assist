@@ -108,6 +108,13 @@ export const userSettings = pgTable("user_settings", {
   onboardingCompletedAt: timestamp("onboarding_completed_at", {
     withTimezone: true,
   }),
+  dismissedRecapWeek: text("dismissed_recap_week"),
+  lastCelebratedGoalMilestone: integer("last_celebrated_goal_milestone")
+    .notNull()
+    .default(0),
+  lastCelebratedStreakMilestone: integer("last_celebrated_streak_milestone")
+    .notNull()
+    .default(0),
   createdAt: timestamp("created_at").defaultNow().notNull(),
   updatedAt: timestamp("updated_at")
     .defaultNow()
@@ -341,6 +348,9 @@ export const period = pgTable(
     })
       .notNull()
       .default(0),
+    safeToSpendAfterIncomplete: boolean("safe_to_spend_after_incomplete")
+      .notNull()
+      .default(false),
     sweepSkippedIncomplete: boolean("sweep_skipped_incomplete")
       .notNull()
       .default(false),
@@ -359,6 +369,10 @@ export const period = pgTable(
       table.userId,
       table.startDate,
       table.createdAt,
+    ),
+    uniqueIndex("periods_user_start_date_uidx").on(
+      table.userId,
+      table.startDate,
     ),
     uniqueIndex("periods_user_salary_tx_uidx")
       .on(table.userId, table.salaryTransactionId)

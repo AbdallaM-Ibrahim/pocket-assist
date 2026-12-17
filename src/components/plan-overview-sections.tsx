@@ -13,6 +13,8 @@ import {
 } from "react";
 import { Amount } from "@/components/amount";
 import { AmountInput } from "@/components/amount-input";
+import { useHideAmounts } from "@/components/hide-amounts-provider";
+import { useOfflineQueue } from "@/components/offline-provider";
 import { Button } from "@/components/ui/button";
 import {
   Card,
@@ -42,8 +44,13 @@ export function PlanOverviewSections({
 }: PlanOverviewSectionsProps) {
   const router = useRouter();
   const t = useTranslations("plan");
+  const tHome = useTranslations("home");
+  const tInsights = useTranslations("insights");
   const tCommon = useTranslations("common");
+  const { hideAmounts } = useHideAmounts();
+  const { isOnline } = useOfflineQueue();
   const idPrefix = useId();
+  const offlineNoteId = `${idPrefix}-offline-note`;
 
   const [plan, setPlan] = useState<ApiPlanSummary>(initialPlan);
   const abortRef = useRef<AbortController | null>(null);
@@ -111,9 +118,22 @@ export function PlanOverviewSections({
     };
   }, [reloadPlan]);
 
-  // Live afford check calculation (N4: unavailable when rates are missing; N9: 0-day horizon on salary day)
+  // Live afford check calculation (N2 + N4: unavailable when safe-to-spend or usualDailySpend is incomplete)
+  const affordDaysLeft = Math.max(0, plan.daysUntilSalary ?? 0);
+  const affordIncomplete =
+    plan.incomplete || (affordDaysLeft > 0 && plan.usualDailySpendIncomplete);
+  const affordMissingPairs = useMemo(() => {
+    const set = new Set<string>(plan.missingRatePairs);
+    if (affordDaysLeft > 0) {
+      for (const pair of plan.usualDailySpendMissingRatePairs) {
+        set.add(pair);
+      }
+    }
+    return Array.from(set).sort();
+  }, [plan.missingRatePairs, plan.usualDailySpendMissingRatePairs, affordDaysLeft]);
+
   const affordResult = useMemo(() => {
-    if (plan.incomplete) return null;
+    if (affordIncomplete) return null;
     const minor = parseDecimalToMinorUnits(affordInput, currency);
     if (!minor || minor <= 0) return null;
     try {
@@ -121,13 +141,13 @@ export function PlanOverviewSections({
         amountMinor: minor,
         safeToSpendMinor: plan.safeToSpendMinor,
         perDayMinor: plan.perDayMinor,
-        daysLeft: Math.max(0, plan.daysUntilSalary ?? 0),
+        daysLeft: affordDaysLeft,
         usualDailySpendMinor: plan.usualDailySpendMinor,
       });
     } catch {
       return null;
     }
-  }, [affordInput, currency, plan]);
+  }, [affordInput, currency, plan, affordIncomplete, affordDaysLeft]);
 
   async function handleSaveFloor(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
@@ -321,13 +341,13 @@ export function PlanOverviewSections({
             />
           </div>
 
-          {plan.incomplete ? (
+          {affordIncomplete ? (
             <p
               role="status"
               className="rounded-xl border border-border bg-muted/40 px-4 py-3 text-sm text-muted-foreground"
             >
               {t("affordIncompleteNotice", {
-                pairs: plan.missingRatePairs.join(", "),
+                pairs: affordMissingPairs.join(", "),
               })}
             </p>
           ) : affordResult ? (
@@ -369,13 +389,22 @@ export function PlanOverviewSections({
         <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-3">
           <div>
             <CardTitle className="text-base">{t("potTitle")}</CardTitle>
-            <CardDescription>{t("potDescription")}</CardDescription>
+            <CardDescription>
+              {t("potDescription")}
+              {!isOnline ? (
+                <span id={offlineNoteId} className="mt-1 block text-xs">
+                  {tHome("offlineActionDisabled")}
+                </span>
+              ) : null}
+            </CardDescription>
           </div>
           <div className="flex flex-wrap gap-2">
             <Button
               type="button"
               size="sm"
               variant="outline"
+              disabled={!isOnline}
+              aria-describedby={!isOnline ? offlineNoteId : undefined}
               onClick={() => {
                 setPotError(null);
                 setPotAmountInput("");
@@ -389,6 +418,8 @@ export function PlanOverviewSections({
               type="button"
               size="sm"
               variant="outline"
+              disabled={!isOnline}
+              aria-describedby={!isOnline ? offlineNoteId : undefined}
               onClick={() => {
                 setPotError(null);
                 setPotAmountInput("");
@@ -402,6 +433,8 @@ export function PlanOverviewSections({
               type="button"
               size="sm"
               variant="outline"
+              disabled={!isOnline}
+              aria-describedby={!isOnline ? offlineNoteId : undefined}
               onClick={() => {
                 setPotError(null);
                 setPotAmountInput("");
@@ -489,12 +522,19 @@ export function PlanOverviewSections({
                 </span>
               </div>
 
-              <div className="h-2 w-full overflow-hidden rounded-full bg-muted">
+              {hideAmounts ? (
                 <div
-                  className="h-full rounded-full bg-primary transition-all"
-                  style={{ width: `${plan.goal.progressPercent}%` }}
+                  aria-hidden="true"
+                  className="h-2 w-full rounded-full bg-muted"
                 />
-              </div>
+              ) : (
+                <div className="h-2 w-full overflow-hidden rounded-full bg-muted">
+                  <div
+                    className="h-full rounded-full bg-primary motion-safe:transition-all"
+                    style={{ inlineSize: `${plan.goal.progressPercent}%` }}
+                  />
+                </div>
+              )}
 
               <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
                 <span>
@@ -507,7 +547,13 @@ export function PlanOverviewSections({
                     minorUnits={plan.goal.targetAmountMinor}
                     currency={currency}
                   />{" "}
-                  ({t("goalProgressSummary", { percent: plan.goal.progressPercent })})
+                  (
+                  {hideAmounts
+                    ? tInsights("hiddenProgressPlaceholder")
+                    : t("goalProgressSummary", {
+                        percent: plan.goal.progressPercent,
+                      })}
+                  )
                 </span>
                 <span>
                   {plan.goal.projectedFinishDate

@@ -5,7 +5,9 @@ import {
   diffCalendarDays,
   getTodayInTimeZone,
   isBoundedIsoDate,
+  isCurrentOrPreviousIsoWeek,
   isValidIsoDate,
+  isValidIsoWeekKey,
   isValidTimeZone,
   timeZoneSchema,
   toLocalIsoDateInTimeZone,
@@ -72,5 +74,20 @@ describe("dates domain utilities", () => {
     expect(wholeMonthsBetween("2026-01-31", "2026-03-30")).toBe(1);
     expect(wholeMonthsBetween("2026-01-31", "2026-03-31")).toBe(2);
     expect(wholeMonthsBetween("2026-05-01", "2026-03-01")).toBe(0);
+  });
+
+  it("validates real ISO weeks and checks current/previous ISO week (O9)", () => {
+    // 2026 has 53 ISO weeks (2026-01-01 is Thu); 2025 has 52 ISO weeks.
+    expect(isValidIsoWeekKey("2026-W53")).toBe(true);
+    expect(isValidIsoWeekKey("2025-W53")).toBe(false);
+    expect(isValidIsoWeekKey("2025-W52")).toBe(true);
+    expect(isValidIsoWeekKey("2026-W00")).toBe(false);
+    expect(isValidIsoWeekKey("2026-W54")).toBe(false);
+
+    // 2026-03-20 is in 2026-W12; previous week is 2026-W11.
+    expect(isCurrentOrPreviousIsoWeek("2026-W12", "2026-03-20")).toBe(true);
+    expect(isCurrentOrPreviousIsoWeek("2026-W11", "2026-03-20")).toBe(true);
+    expect(isCurrentOrPreviousIsoWeek("2026-W10", "2026-03-20")).toBe(false);
+    expect(isCurrentOrPreviousIsoWeek("2026-W13", "2026-03-20")).toBe(false);
   });
 });

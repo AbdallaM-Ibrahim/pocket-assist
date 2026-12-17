@@ -1,5 +1,6 @@
 "use client";
 
+import { Sparkles } from "lucide-react";
 import { useRouter } from "next/navigation";
 import { useTranslations } from "next-intl";
 import { useId, useState, type FormEvent } from "react";
@@ -58,6 +59,7 @@ function PaydayPlanForm({
 }) {
   const router = useRouter();
   const t = useTranslations("plan");
+  const tCelebrations = useTranslations("celebrations");
   const tCommon = useTranslations("common");
   const idPrefix = useId();
 
@@ -136,6 +138,33 @@ function PaydayPlanForm({
 
   return (
     <form onSubmit={handleUpdateSaving} noValidate className="space-y-5">
+      <div className="celebration-card rounded-xl border border-emerald-500/35 bg-emerald-500/10 px-4 py-3 text-emerald-950 dark:text-emerald-100">
+        <span
+          aria-hidden="true"
+          className="celebration-spark absolute end-8 inset-block-start-2 size-1.5 rounded-full bg-emerald-500"
+        />
+        <span
+          aria-hidden="true"
+          className="celebration-spark absolute end-16 inset-block-end-2 size-1 rounded-full bg-teal-400 [animation-delay:160ms]"
+        />
+        <div className="flex items-center gap-2.5">
+          <div
+            aria-hidden="true"
+            className="flex size-7 shrink-0 items-center justify-center rounded-full bg-emerald-500/20 text-emerald-700 dark:text-emerald-300"
+          >
+            <Sparkles className="size-4" />
+          </div>
+          <div>
+            <p className="text-xs font-semibold uppercase tracking-wide opacity-80">
+              {tCelebrations("paydayBadge")}
+            </p>
+            <p className="text-sm font-medium">
+              {tCelebrations("paydayHeadline")}
+            </p>
+          </div>
+        </div>
+      </div>
+
       <p className="text-sm text-muted-foreground">{t("paydaySubtitle")}</p>
 
       {snapshot.sweepSkippedIncomplete ? (
@@ -144,6 +173,17 @@ function PaydayPlanForm({
           className="rounded-xl border border-border bg-muted/50 px-4 py-3 text-xs text-muted-foreground"
         >
           {t("paydaySweepSkippedIncomplete", {
+            pairs: snapshot.missingRatePairs.join(", "),
+          })}
+        </div>
+      ) : null}
+
+      {snapshot.safeToSpendAfterIncomplete ? (
+        <div
+          role="status"
+          className="rounded-xl border border-border bg-muted/50 px-4 py-3 text-xs text-muted-foreground"
+        >
+          {t("paydayRemainderIncompleteNotice", {
             pairs: snapshot.missingRatePairs.join(", "),
           })}
         </div>
@@ -216,10 +256,16 @@ function PaydayPlanForm({
         <div className="flex items-center justify-between gap-4 py-3.5 text-base font-semibold">
           <dt>{t("paydaySafeToSpend")}</dt>
           <dd>
-            <Amount
-              minorUnits={snapshot.safeToSpendAfterMinor}
-              currency={homeCurrency}
-            />
+            {snapshot.safeToSpendAfterIncomplete ? (
+              <span className="text-muted-foreground">
+                {t("paydayIncompleteRemainder")}
+              </span>
+            ) : (
+              <Amount
+                minorUnits={snapshot.safeToSpendAfterMinor}
+                currency={homeCurrency}
+              />
+            )}
           </dd>
         </div>
       </dl>

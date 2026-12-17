@@ -7,6 +7,13 @@ import type { CategoryKind } from "@/domain/categories";
 import type { CreditSummary } from "@/domain/credit";
 import type { EffectiveRateResult } from "@/domain/exchange";
 import type {
+  CategorySpendingSummary,
+  NetWorthHistory,
+  PeriodSavingsRateRow,
+  StreakSummary,
+  WeeklyRecapSummary,
+} from "@/domain/insights";
+import type {
   GoalProjection,
   LateSalaryState,
   PotEntryKind,
@@ -145,6 +152,7 @@ export interface ApiPeriod {
   savingMinor: number;
   sweptMinor: number;
   safeToSpendAfterMinor: number;
+  safeToSpendAfterIncomplete: boolean;
   sweepSkippedIncomplete: boolean;
   missingRatePairs: string[];
 }
@@ -158,6 +166,7 @@ export interface ApiPaydayPlan {
   savingMinor: number;
   sweptMinor: number;
   safeToSpendAfterMinor: number;
+  safeToSpendAfterIncomplete: boolean;
   sweepSkippedIncomplete: boolean;
   missingRatePairs: string[];
 }
@@ -185,6 +194,8 @@ export interface ApiPlanSummary {
   } | null;
   lateSalary: LateSalaryState;
   usualDailySpendMinor: number | null;
+  usualDailySpendIncomplete: boolean;
+  usualDailySpendMissingRatePairs: string[];
   overspendGoalDays: number | null;
   pot: {
     balanceMinor: number;
@@ -202,4 +213,32 @@ export interface ApiTransactionPreview {
   safeToSpendAfterMinor: number;
   incomplete: boolean;
   missingRatePairs: string[];
+}
+
+export interface ApiCelebrationsState {
+  pendingGoalMilestone: 25 | 50 | 75 | 100 | null;
+  pendingStreakMilestone: 4 | 12 | 26 | 52 | null;
+  lastCelebratedGoalMilestone: number;
+  lastCelebratedStreakMilestone: number;
+}
+
+export interface ApiHomeRetentionData {
+  weeklyRecap: WeeklyRecapSummary;
+  streak: StreakSummary;
+  celebrations: ApiCelebrationsState;
+}
+
+export interface ApiInsightsData {
+  homeCurrency: string;
+  todayIso: string;
+  categorySpending: CategorySpendingSummary;
+  savingsRate: PeriodSavingsRateRow[];
+  netWorth: NetWorthHistory;
+  goal: {
+    projection: GoalProjection;
+    averageMonthlyPotGrowthMinor: number;
+  } | null;
+  weeklyRecap: WeeklyRecapSummary;
+  streak: StreakSummary;
+  celebrations: ApiCelebrationsState;
 }

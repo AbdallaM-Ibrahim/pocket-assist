@@ -27,7 +27,33 @@ it shows anything as spendable, and it never asks you to backfill missed days.
   arrived in your local account each month.
 - **One savings goal** with a projected finish date, and a "can I afford it?" check before big
   purchases.
+- **Insights, weekly recap and streaks** — spending by category compared to prior periods, savings
+  rate per period, net worth over time, live goal what-if projections, a weekly recap card, and a
+  quiet weekly streak.
 - **Hide amounts** with one tap when someone is looking at your screen.
+- **Installable PWA with offline quick entry** — add to your phone's home screen and log expenses
+  or income offline; entries queue locally and sync automatically when you reconnect.
+
+## Installing on a phone & offline support
+
+Pocket Assist ships a Web App Manifest (`/manifest.webmanifest`) and a service worker (`/sw.js`):
+
+- **HTTPS (or `localhost`) is required:** browsers only allow installing a PWA and registering a
+  service worker over HTTPS (or `http://localhost` for local testing). In production, serve Pocket
+  Assist behind an HTTPS reverse proxy such as `tailscale serve`, Caddy, or Nginx.
+- **Installing on iPhone / iPad (Safari):** open your Pocket Assist URL in Safari, tap the **Share**
+  button, and choose **Add to Home Screen**.
+- **Installing on Android (Chrome / Edge / Firefox):** open your Pocket Assist URL, open the browser
+  menu, and tap **Install app** or **Add to Home screen**.
+- **What works offline:** **Quick entry** for expenses and income. On every authenticated load,
+  Pocket Assist caches your active accounts, categories, ranked quick-entry categories, timezone,
+  and last safe-to-spend reference in IndexedDB on your device. If you go offline (including a cold
+  start via `/offline`), Quick entry uses that local cache for the last verified user on this
+  device, derives today's date from your cached timezone, queues entries locally, and replays them
+  one by one in order once your session is verified back online. Transfers, Activity, Plan, and
+  Insights require a connection; Home and Insights show their last loaded timestamp while offline
+  and disable actions that need a connection. API responses and authenticated HTML pages are never
+  cached by the service worker.
 
 ## How do I…
 

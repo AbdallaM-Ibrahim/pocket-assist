@@ -45,6 +45,7 @@ export async function GET(request: Request) {
   const url = new URL(request.url);
   const accountIdParam = url.searchParams.get("accountId");
   const categoryIdParam = url.searchParams.get("categoryId");
+  const untrackedParam = url.searchParams.get("untracked");
   const typeParam = url.searchParams.get("type");
   const fromParam = url.searchParams.get("from");
   const toParam = url.searchParams.get("to");
@@ -86,10 +87,13 @@ export async function GET(request: Request) {
     limit = n;
   }
 
+  const untracked = untrackedParam === "1" || untrackedParam === "true";
+
   const [result, lastUsedAccountId] = await Promise.all([
     listTransactions(auth.user.id, {
       accountId: accountIdParam ?? undefined,
-      categoryId: categoryIdParam ?? undefined,
+      categoryId: untracked ? undefined : (categoryIdParam ?? undefined),
+      untracked,
       type: parsedType?.success ? parsedType.data : undefined,
       from: fromParam ?? undefined,
       to: toParam ?? undefined,

@@ -1,0 +1,2 @@
+ALTER TABLE "periods" ADD COLUMN "safe_to_spend_after_incomplete" boolean DEFAULT false NOT NULL;--> statement-breakpoint
+CREATE UNIQUE INDEX "periods_user_start_date_uidx" ON "periods" USING btree ("user_id","start_date");

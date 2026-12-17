@@ -49,6 +49,10 @@ interface ActivityListProps {
   rates: ApiRate[];
   homeCurrency: string;
   todayIso: string;
+  initialCategoryId?: string;
+  initialUntracked?: boolean;
+  initialFrom?: string;
+  initialTo?: string;
 }
 
 function formatDayHeading(dayKey: string, locale: string): string {
@@ -71,7 +75,12 @@ export function ActivityList({
   rates,
   homeCurrency,
   todayIso,
+  initialCategoryId = "",
+  initialUntracked = false,
+  initialFrom = "",
+  initialTo = "",
 }: ActivityListProps) {
+  const router = useRouter();
   const locale = useLocale();
   const { hideAmounts } = useHideAmounts();
   const t = useTranslations("activity");
@@ -87,6 +96,12 @@ export function ActivityList({
   );
   const [accountFilter, setAccountFilter] = useState<string>("");
   const [typeFilter, setTypeFilter] = useState<string>("");
+  const [categoryFilter, setCategoryFilter] =
+    useState<string>(initialCategoryId);
+  const [untrackedFilter, setUntrackedFilter] =
+    useState<boolean>(initialUntracked);
+  const [fromFilter, setFromFilter] = useState<string>(initialFrom);
+  const [toFilter, setToFilter] = useState<string>(initialTo);
   const [loading, setLoading] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
   const [listError, setListError] = useState<string | null>(null);
@@ -98,6 +113,10 @@ export function ActivityList({
     async (opts: {
       account: string;
       type: string;
+      categoryId?: string;
+      untracked?: boolean;
+      from?: string;
+      to?: string;
       cursor?: string | null;
       append?: boolean;
     }) => {
@@ -117,6 +136,13 @@ export function ActivityList({
         const params = new URLSearchParams();
         if (opts.account) params.set("accountId", opts.account);
         if (opts.type) params.set("type", opts.type);
+        if (opts.untracked) {
+          params.set("untracked", "1");
+        } else if (opts.categoryId) {
+          params.set("categoryId", opts.categoryId);
+        }
+        if (opts.from) params.set("from", opts.from);
+        if (opts.to) params.set("to", opts.to);
         if (opts.cursor) params.set("cursor", opts.cursor);
         const qs = params.toString();
 
@@ -161,6 +187,10 @@ export function ActivityList({
       void fetchList({
         account: accountFilter,
         type: typeFilter,
+        categoryId: categoryFilter,
+        untracked: untrackedFilter,
+        from: fromFilter,
+        to: toFilter,
         cursor: null,
         append: false,
       });
@@ -169,7 +199,15 @@ export function ActivityList({
     return () => {
       window.removeEventListener(DATA_CHANGED_EVENT, handler);
     };
-  }, [fetchList, accountFilter, typeFilter]);
+  }, [
+    fetchList,
+    accountFilter,
+    typeFilter,
+    categoryFilter,
+    untrackedFilter,
+    fromFilter,
+    toFilter,
+  ]);
 
   useEffect(() => {
     return () => {
@@ -183,10 +221,39 @@ export function ActivityList({
     void fetchList({
       account: nextAccount,
       type: nextType,
+      categoryId: categoryFilter,
+      untracked: untrackedFilter,
+      from: fromFilter,
+      to: toFilter,
       cursor: null,
       append: false,
     });
   };
+
+  const handleClearExtraFilters = () => {
+    setCategoryFilter("");
+    setUntrackedFilter(false);
+    setFromFilter("");
+    setToFilter("");
+    router.replace("/activity");
+    void fetchList({
+      account: accountFilter,
+      type: typeFilter,
+      categoryId: "",
+      untracked: false,
+      from: "",
+      to: "",
+      cursor: null,
+      append: false,
+    });
+  };
+
+  const activeCategoryName = useMemo(() => {
+    if (!categoryFilter) return null;
+    const cat = categories.find((c) => c.id === categoryFilter);
+    if (!cat) return null;
+    return cat.isSystem ? tCategories("untrackedLabel") : cat.name;
+  }, [categoryFilter, categories, tCategories]);
 
   const groupedByDay = useMemo(() => {
     const groups: { dayKey: string; items: ApiTransaction[] }[] = [];
@@ -230,7 +297,36 @@ export function ActivityList({
 
   return (
     <div className="space-y-6">
-      <search aria-label={t("filtersLabel")}>
+      <search aria-label={t("filtersLabel")} className="space-y-3">
+        {categoryFilter || untrackedFilter || fromFilter || toFilter ? (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-muted/40 px-3 py-2 text-xs">
+            <div className="flex flex-wrap items-center gap-2 text-foreground">
+              {untrackedFilter ? (
+                <span className="font-medium">
+                  {t("activeFilterUntracked")}
+                </span>
+              ) : activeCategoryName ? (
+                <span className="font-medium">
+                  {t("activeFilterCategory", { name: activeCategoryName })}
+                </span>
+              ) : null}
+              {fromFilter && toFilter ? (
+                <span className="text-muted-foreground">
+                  {t("activeFilterDates", { from: fromFilter, to: toFilter })}
+                </span>
+              ) : null}
+            </div>
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              onClick={handleClearExtraFilters}
+              className="h-7 px-2 text-xs"
+            >
+              {t("clearFilters")}
+            </Button>
+          </div>
+        ) : null}
         <div className="grid gap-3 sm:grid-cols-2">
           <div className="space-y-1.5">
             <label
@@ -398,6 +494,10 @@ export function ActivityList({
                   void fetchList({
                     account: accountFilter,
                     type: typeFilter,
+                    categoryId: categoryFilter,
+                    untracked: untrackedFilter,
+                    from: fromFilter,
+                    to: toFilter,
                     cursor: nextCursor,
                     append: true,
                   })
@@ -630,6 +730,14 @@ function EditTransactionForm({
         const data = (await res.json().catch(() => null)) as {
           code?: string;
         } | null;
+        if (data?.code === "SALARY_TRANSACTION_DATE_LOCKED") {
+          setEditError(t("errorEditSalaryTxDate"));
+          return;
+        }
+        if (data?.code === "SALARY_TRANSACTION_TYPE_LOCKED") {
+          setEditError(t("errorEditSalaryTxType"));
+          return;
+        }
         if (data?.code === "ARCHIVED_CREDIT_OWES_MONEY") {
           setEditError(t("errorArchivedCreditOwes"));
           return;
@@ -665,6 +773,14 @@ function EditTransactionForm({
         } | null;
         if (data?.code === "SALARY_TRANSACTION_LOCKED") {
           setEditError(t("errorDeleteSalaryTx"));
+          return;
+        }
+        if (data?.code === "SALARY_TRANSACTION_DATE_LOCKED") {
+          setEditError(t("errorEditSalaryTxDate"));
+          return;
+        }
+        if (data?.code === "SALARY_TRANSACTION_TYPE_LOCKED") {
+          setEditError(t("errorEditSalaryTxType"));
           return;
         }
         if (data?.code === "ARCHIVED_CREDIT_OWES_MONEY") {

@@ -1,7 +1,8 @@
 import { redirect } from "next/navigation";
 import { getTranslations } from "next-intl/server";
+import { z } from "zod";
 import { ActivityList } from "@/components/activity-list";
-import { getTodayInTimeZone } from "@/domain/dates";
+import { getTodayInTimeZone, isBoundedIsoDate } from "@/domain/dates";
 import {
   getUserCurrenciesNeedingDailyRates,
   listAccountOptions,
@@ -12,12 +13,36 @@ import { getRatesToHome } from "@/server/rates";
 import { listTransactions } from "@/server/transactions";
 import { getCachedUserSettings } from "@/server/users";
 
-export default async function ActivityPage() {
+const uuidSchema = z.string().uuid();
+
+export default async function ActivityPage({
+  searchParams,
+}: {
+  searchParams: Promise<Record<string, string | string[] | undefined>>;
+}) {
   const t = await getTranslations("activity");
   const user = await getSessionUser();
   if (!user) {
     redirect("/sign-in");
   }
+
+  const sp = await searchParams;
+  const rawCategoryId =
+    typeof sp.categoryId === "string" ? sp.categoryId : undefined;
+  const rawUntracked =
+    typeof sp.untracked === "string" ? sp.untracked : undefined;
+  const rawFrom = typeof sp.from === "string" ? sp.from : undefined;
+  const rawTo = typeof sp.to === "string" ? sp.to : undefined;
+
+  const initialUntracked = rawUntracked === "1" || rawUntracked === "true";
+  const initialCategoryId =
+    !initialUntracked &&
+    rawCategoryId &&
+    uuidSchema.safeParse(rawCategoryId).success
+      ? rawCategoryId
+      : "";
+  const initialFrom = rawFrom && isBoundedIsoDate(rawFrom) ? rawFrom : "";
+  const initialTo = rawTo && isBoundedIsoDate(rawTo) ? rawTo : "";
 
   const settings = await getCachedUserSettings(user.id);
   const currenciesNeedingDaily = await getUserCurrenciesNeedingDailyRates(
@@ -27,7 +52,13 @@ export default async function ActivityPage() {
   );
 
   const [txResult, accounts, categories, ratesMap] = await Promise.all([
-    listTransactions(user.id, { limit: 30 }),
+    listTransactions(user.id, {
+      limit: 30,
+      categoryId: initialCategoryId || undefined,
+      untracked: initialUntracked,
+      from: initialFrom || undefined,
+      to: initialTo || undefined,
+    }),
     listAccountOptions(user.id, { includeArchived: true }),
     listCategories(user.id),
     getRatesToHome(settings.homeCurrency, currenciesNeedingDaily),
@@ -52,6 +83,10 @@ export default async function ActivityPage() {
         rates={Array.from(ratesMap.values())}
         homeCurrency={settings.homeCurrency}
         todayIso={getTodayInTimeZone(settings.timezone)}
+        initialCategoryId={initialCategoryId}
+        initialUntracked={initialUntracked}
+        initialFrom={initialFrom}
+        initialTo={initialTo}
       />
     </div>
   );

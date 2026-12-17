@@ -5,6 +5,7 @@ import type { z } from "zod";
 import { getAuth, type AuthSession } from "./auth";
 
 export const MAX_JSON_BODY_BYTES = 16_384; // 16 KiB
+export const EXPECTED_USER_ID_HEADER = "x-expected-user-id";
 
 type ApiAuthResult =
   | { ok: true; session: AuthSession["session"]; user: AuthSession["user"] }
@@ -186,7 +187,28 @@ export async function requireApiMutation(
       reader.releaseLock();
     }
   }
-  return requireApiUser();
+  const authResult = await requireApiUser();
+  if (!authResult.ok) {
+    return authResult;
+  }
+
+  // O1: Reject offline-originated or replayed mutations when the expected user header
+  // does not match the authenticated session user.
+  const expectedUserId = request.headers.get(EXPECTED_USER_ID_HEADER)?.trim();
+  if (expectedUserId && expectedUserId !== authResult.user.id) {
+    return {
+      ok: false,
+      response: NextResponse.json(
+        {
+          error: "Session user mismatch",
+          code: "SESSION_USER_MISMATCH",
+        },
+        { status: 409 },
+      ),
+    };
+  }
+
+  return authResult;
 }
 
 async function readBoundedBodyText(

@@ -2,6 +2,7 @@ import { redirect } from "next/navigation";
 import type { ReactNode } from "react";
 import { AppShell } from "@/components/app-shell";
 import { HideAmountsProvider } from "@/components/hide-amounts-provider";
+import { OfflineProvider } from "@/components/offline-provider";
 import { TimezoneSync } from "@/components/timezone-sync";
 import { getTodayInTimeZone } from "@/domain/dates";
 import { getSessionUser } from "@/server/api-auth";
@@ -23,7 +24,9 @@ export default async function AuthenticatedAppLayout({
   return (
     <HideAmountsProvider initialHideAmounts={settings.hideAmounts}>
       <TimezoneSync initialTimezone={settings.timezone} />
-      <AppShell todayIso={todayIso}>{children}</AppShell>
+      <OfflineProvider userId={user.id}>
+        <AppShell todayIso={todayIso}>{children}</AppShell>
+      </OfflineProvider>
     </HideAmountsProvider>
   );
 }

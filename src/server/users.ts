@@ -3,6 +3,8 @@ import { cache } from "react";
 import {
   canonicalizeTimeZone,
   DEFAULT_TIMEZONE,
+  getTodayInTimeZone,
+  isCurrentOrPreviousIsoWeek,
 } from "@/domain/dates";
 import {
   DEFAULT_ACTIVE_CURRENCIES,
@@ -29,6 +31,9 @@ export interface UserSettingsPatch {
   timezone?: string;
   hideAmounts?: boolean;
   minimumMonthlySavingMinor?: number;
+  dismissedRecapWeek?: string | null;
+  lastCelebratedGoalMilestone?: number;
+  lastCelebratedStreakMilestone?: number;
 }
 
 export function resolveEffectiveTimeZone(timezone: string | null): string {
@@ -223,6 +228,42 @@ export async function updateUserSettings(
     }
     if (patch.minimumMonthlySavingMinor !== undefined) {
       updates.minimumMonthlySavingMinor = patch.minimumMonthlySavingMinor;
+    }
+    if (patch.dismissedRecapWeek !== undefined) {
+      if (patch.dismissedRecapWeek !== null) {
+        const effectiveTz = patch.timezone ?? existing.timezone;
+        const todayIso = getTodayInTimeZone(effectiveTz);
+        if (!isCurrentOrPreviousIsoWeek(patch.dismissedRecapWeek, todayIso)) {
+          return {
+            ok: false as const,
+            status: 400,
+            code: "INVALID_RECAP_WEEK",
+            error:
+              "Recap dismissal must be for the current or previous ISO week",
+          };
+        }
+      }
+      updates.dismissedRecapWeek = patch.dismissedRecapWeek;
+    }
+    if (patch.lastCelebratedGoalMilestone !== undefined) {
+      // O9: Milestone acknowledgements only move forward under the settings lock.
+      const nextGoalMilestone = Math.max(
+        existing.lastCelebratedGoalMilestone,
+        patch.lastCelebratedGoalMilestone,
+      );
+      if (nextGoalMilestone !== existing.lastCelebratedGoalMilestone) {
+        updates.lastCelebratedGoalMilestone = nextGoalMilestone;
+      }
+    }
+    if (patch.lastCelebratedStreakMilestone !== undefined) {
+      // O9: Milestone acknowledgements only move forward under the settings lock.
+      const nextStreakMilestone = Math.max(
+        existing.lastCelebratedStreakMilestone,
+        patch.lastCelebratedStreakMilestone,
+      );
+      if (nextStreakMilestone !== existing.lastCelebratedStreakMilestone) {
+        updates.lastCelebratedStreakMilestone = nextStreakMilestone;
+      }
     }
 
     if (patch.activeCurrencies !== undefined) {

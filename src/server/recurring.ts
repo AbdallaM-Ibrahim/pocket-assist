@@ -114,6 +114,7 @@ export interface PaydayPlanSnapshot {
   savingMinor: number;
   sweptMinor: number;
   safeToSpendAfterMinor: number;
+  safeToSpendAfterIncomplete: boolean;
   sweepSkippedIncomplete: boolean;
   missingRatePairs: string[];
 }
@@ -951,10 +952,10 @@ export async function confirmRecurringOccurrence(
         .limit(1);
 
       if (existingTx) {
-        const existingPayday =
-          item.startsPeriod && options?.loadExistingPaydayPlan
-            ? await options.loadExistingPaydayPlan(tx, userId, existingTx.id)
-            : null;
+        // N4: Look up the immutable payday snapshot by salaryTransactionId regardless of later edits to item.startsPeriod.
+        const existingPayday = options?.loadExistingPaydayPlan
+          ? await options.loadExistingPaydayPlan(tx, userId, existingTx.id)
+          : null;
         return {
           ok: true as const,
           idempotentReplay: true,
@@ -1170,6 +1171,14 @@ export async function confirmRecurringOccurrence(
     };
   } catch (err) {
     const code = getPgErrorCode(err);
+    if (code === "23505") {
+      return {
+        ok: false,
+        status: 409,
+        code: "PERIOD_START_DATE_CONFLICT",
+        error: "A period already starts on this date",
+      };
+    }
     if (code === "23503") {
       return {
         ok: false,

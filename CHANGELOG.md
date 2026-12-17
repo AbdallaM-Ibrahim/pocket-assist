@@ -3,6 +3,42 @@
 All notable changes to Pocket Assist are listed here. The project follows
 [Semantic Versioning](https://semver.org/); anything before 1.0.0 may still change shape.
 
+## [0.5.0] - 2026-12-17
+
+Insights, a weekly recap and offline quick entry.
+
+### Added
+- **Insights**: spending by category against your previous periods, savings rate per salary
+  period, net worth over time, and a "what if I saved more" slider for the goal date.
+- **Weekly recap** on Home from Friday to Sunday: what you spent compared with the same days last
+  week, what you saved, and how far the goal moved.
+- **Streak** of weeks with at least one entry, and a small celebration at 25, 50, 75 and 100% of
+  the goal and at 4, 12, 26 and 52 weeks.
+- **Install as an app**: a web app manifest and a service worker, so Pocket Assist can be added to
+  a phone's home screen.
+- **Offline quick entry**: log an expense or income with no connection, even from a cold start.
+  Entries wait on the device and are sent one by one when you are back online. An entry the server
+  refuses is kept and shown for you to correct or discard; nothing is dropped silently.
+
+### Changed
+- While offline, Home and Insights say when their figures were last loaded, and actions that need
+  a connection are switched off with an explanation.
+- The first save of an online expense or transfer waits for the "left after" check; income shows
+  it too.
+- With amounts hidden, charts, bars and progress are replaced by a placeholder, not just the
+  labels.
+
+### Fixed
+- Offline data is tied to the signed-in person: a different account on the same device never sees
+  or sends someone else's queued entries, and signing out clears them only after the sign-out
+  succeeded.
+- A missing exchange rate marks only the figures that depend on it as incomplete, in Insights and
+  the recap as well.
+- An overdue bill reserves every unpaid occurrence, however many there are.
+- Only one period can start on a given date, and the date of the salary entry that started a
+  period cannot be changed.
+- An archived credit account cannot be edited into owing money.
+
 ## [0.4.1] - 2026-12-17
 
 A correctness release for the plan. If you installed 0.4.0, update.
@@ -63,5 +99,6 @@ First public release. It bundles the first four development milestones.
 - Catch-up by entering current balances.
 - Three-step onboarding and the home screen.
 
+[0.5.0]: https://github.com/AbdallaM-Ibrahim/pocket-assist/releases/tag/v0.5.0
 [0.4.1]: https://github.com/AbdallaM-Ibrahim/pocket-assist/releases/tag/v0.4.1
 [0.4.0]: https://github.com/AbdallaM-Ibrahim/pocket-assist/releases/tag/v0.4.0

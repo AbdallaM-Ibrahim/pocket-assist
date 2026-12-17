@@ -12,6 +12,8 @@ import {
   computePotAndGoalMetrics,
   computeSafeToSpend,
   computeUsualDailySpend,
+  computeUsualDailySpendDetailed,
+  countBillOccurrencesBefore,
   validateCatchUpNamedSpends,
 } from "./plan";
 
@@ -714,5 +716,80 @@ describe("plan domain rules (Milestone 4)", () => {
     expect(withMissingRate.incomplete).toBe(true);
     expect(withMissingRate.missingRatePairs).toEqual(["EUR->EGP"]);
     expect(withMissingRate.spendableCashMinor).toBe(0);
+  });
+
+  it("computes bill reserve occurrence counts arithmetically with no 120-occurrence cap (N8)", () => {
+    // Monthly bill unpaid from 2016-01-15 with cutoff 2026-03-15 -> 122 occurrences (Jan 2016 .. Feb 2026)
+    expect(
+      countBillOccurrencesBefore("2016-01-15", "2026-03-15", {
+        intervalUnit: "month",
+        intervalCount: 1,
+        anchorDay: 15,
+      }),
+    ).toBe(122);
+
+    const assembled = assembleSafeToSpendInputs({
+      homeCurrency: "EGP",
+      todayIso: "2026-03-01",
+      dailyRates: [],
+      accounts: [
+        {
+          id: "debit-1",
+          type: "debit",
+          currency: "EGP",
+          archived: false,
+          includeInSpendable: true,
+          balanceMinor: 500_000,
+          customRateToHome: null,
+        },
+      ],
+      recurringItems: [
+        {
+          id: "sal-1",
+          kind: "income",
+          active: true,
+          startsPeriod: true,
+          currency: "EGP",
+          expectedAmountMinor: 100_000,
+          intervalUnit: "month",
+          intervalCount: 1,
+          anchorDay: 15,
+          nextDueDate: "2026-03-15",
+          lastPaidDate: "2026-02-15",
+          createdOn: "2016-01-01",
+          defaultAccountId: "debit-1",
+        },
+        {
+          id: "bill-122",
+          kind: "bill",
+          active: true,
+          startsPeriod: false,
+          currency: "EGP",
+          expectedAmountMinor: 1_000,
+          intervalUnit: "month",
+          intervalCount: 1,
+          anchorDay: 15,
+          nextDueDate: "2016-01-15",
+          lastPaidDate: null,
+          createdOn: "2016-01-01",
+          defaultAccountId: "debit-1",
+        },
+      ],
+    });
+    expect(assembled.billsReservedMinor).toBe(122_000);
+  });
+
+  it("marks usual daily spend incomplete when a sample has a missing exchange rate (N2)", () => {
+    const res = computeUsualDailySpendDetailed({
+      samples: [
+        { occurredOn: "2026-03-05", spendHomeMinor: 1000 },
+        { occurredOn: "2026-03-06", spendHomeMinor: null, missingRatePair: "USD->EGP" },
+      ],
+      earliestHistoryDate: "2026-03-01",
+      todayIso: "2026-03-10",
+    });
+    expect(res.incomplete).toBe(true);
+    expect(res.usualDailySpendMinor).toBeNull();
+    expect(res.missingRatePairs).toEqual(["USD->EGP"]);
   });
 });
