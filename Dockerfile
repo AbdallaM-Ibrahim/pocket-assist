@@ -15,7 +15,9 @@ WORKDIR /app
 COPY --from=deps /app/node_modules ./node_modules
 COPY . .
 ENV NEXT_TELEMETRY_DISABLED=1
-RUN pnpm build
+# The build prerenders pages that load the auth module, which refuses to start without a secret.
+# This value exists only for this command: the runner stage reads the real one at start-up.
+RUN BETTER_AUTH_SECRET=build-time-only-placeholder-not-used-at-runtime pnpm build
 
 FROM node:24-alpine AS runner
 WORKDIR /app
