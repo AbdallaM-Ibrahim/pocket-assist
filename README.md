@@ -6,7 +6,7 @@ I built it because every budgeting app I tried asked for too much input and fell
 week I stopped logging. Pocket Assist reserves money for bills, card payments and savings *before*
 it shows anything as spendable, and it never asks you to backfill missed days.
 
-> Status: pre-1.0. It works end to end, but expect rough edges until `v1.0.0`.
+> Status: 1.0 and in daily use. See the [changelog](./CHANGELOG.md) for what each release changed.
 
 ## What it does
 
@@ -68,6 +68,8 @@ Pocket Assist supports optional Web Push notifications:
   ```bash
   pnpm exec web-push generate-vapid-keys
   ```
+  If you only run the Docker image and have no Node.js on the host, the same command works in a
+  throwaway container: `docker run --rm node:24-alpine npx --yes web-push generate-vapid-keys`.
   Set `VAPID_PUBLIC_KEY`, `VAPID_PRIVATE_KEY`, and `VAPID_SUBJECT` (e.g. `mailto:you@example.com` or your `https://` origin) in `.env`. When these variables are omitted, the app runs normally without push notifications.
 - **How to enable:** open *More → Notifications* and tap **Enable notifications on this device**. Browser permission is requested only after you press that button.
 - **HTTPS requirement:** browsers require HTTPS (or `http://localhost` for local development) for service workers and Web Push.
@@ -109,7 +111,7 @@ See [docs/SPEC.md](./docs/SPEC.md) for the full product specification and roadma
 
 ### Prerequisites
 
-- Node.js 22+ (tested on Node 26)
+- Node.js 22+ (developed on Node 26; the Docker image runs Node 24)
 - pnpm 12+
 - Docker (for local PostgreSQL)
 
@@ -170,11 +172,60 @@ Build and start both PostgreSQL and the app container (database migrations run a
 ```bash
 cp .env.example .env
 # Edit .env: set POSTGRES_PASSWORD (URL-safe, e.g. `openssl rand -hex 24`),
-# BETTER_AUTH_SECRET (at least 32 chars), and BETTER_AUTH_URL.
+# BETTER_AUTH_SECRET (at least 32 chars), BETTER_AUTH_URL, and the SMTP_* settings.
 docker compose up -d --build
 ```
 
-Both Postgres and the app bind to `127.0.0.1` by default (overridable via `POSTGRES_BIND_HOST` and `APP_BIND_HOST`). In production, place the app behind an HTTPS reverse proxy (such as `tailscale serve`) — only the proxy should reach the app port — and set `BETTER_AUTH_URL` to your public HTTPS origin. Configure `Strict-Transport-Security` (HSTS) on the HTTPS reverse proxy.
+Things to know before the first run:
+
+- **Email is required.** The container always runs in production mode, where sign-in codes are
+  never printed to the console. Without `SMTP_HOST` nobody can sign in.
+- **`BETTER_AUTH_URL` must match the address in your browser exactly**, including the port when it
+  is not 443 — for example `https://my-host.example.ts.net:8443`.
+- **Keep it apart from a development checkout.** Compose names its containers, volume and network
+  after the folder, and both setups read `.env`. Use a separate clone for the copy you rely on (for
+  example `~/apps/pocket-assist`), and set `POSTGRES_PORT` / `APP_PORT` if the defaults are taken.
+
+Both Postgres and the app bind to `127.0.0.1` by default (overridable via `POSTGRES_BIND_HOST` and `APP_BIND_HOST`). In production, place the app behind an HTTPS reverse proxy — only the proxy should reach the app port — and set `BETTER_AUTH_URL` to your public HTTPS origin. With `tailscale serve` that is one command, and the app stays inside your tailnet:
+
+```bash
+tailscale serve --bg --https=443 http://127.0.0.1:3000
+```
+
+If your proxy can add response headers (Caddy, Nginx), set `Strict-Transport-Security` (HSTS) there. `tailscale serve` cannot add headers, so that setup runs without HSTS.
+
+### Backing up and restoring
+
+All your data lives in the PostgreSQL volume. Take a dump before every update, and on a schedule
+(cron or a systemd timer) to a disk other than the one the database is on:
+
+```bash
+docker compose exec -T postgres sh -c 'pg_dump -U "$POSTGRES_USER" -Fc "$POSTGRES_DB"' \
+  > pocket-assist-$(date +%F).dump
+```
+
+Restoring replaces the current data with the contents of the dump:
+
+```bash
+docker compose stop app
+docker compose exec -T postgres sh -c \
+  'pg_restore -U "$POSTGRES_USER" -d "$POSTGRES_DB" --clean --if-exists --no-owner' \
+  < pocket-assist-2026-12-17.dump
+docker compose start app
+```
+
+### Updating to a new release
+
+```bash
+# 1. back up (see above), then:
+git fetch --tags
+git checkout v1.0.1                # the release you are moving to
+docker compose up -d --build       # migrations run when the container starts
+docker compose logs app --tail 20  # expect "Database migrations completed."
+```
+
+Then open the app: you should still be signed in and Home should show the same numbers. If you use
+notifications, send yourself a test from *More → Notifications*.
 
 ## Environment Variables
 
@@ -186,7 +237,7 @@ Both Postgres and the app bind to `127.0.0.1` by default (overridable via `POSTG
 | `BETTER_AUTH_URL` | Yes | `http://localhost:3000` | Public base URL of the app |
 | `GOOGLE_CLIENT_ID` | No | — | Google OAuth client ID (omit to hide Google sign-in) |
 | `GOOGLE_CLIENT_SECRET` | No | — | Google OAuth client secret |
-| `SMTP_HOST` | Yes (prod) | — | SMTP server hostname (omit in dev to log OTP codes to console) |
+| `SMTP_HOST` | Yes (prod, Docker) | — | SMTP server hostname (omit in dev to log OTP codes to console) |
 | `SMTP_PORT` | No | `587` | SMTP server port |
 | `SMTP_SECURE` | No | `false` | Use TLS (`true` for port 465; `requireTLS` is enforced in prod when `false`) |
 | `SMTP_USER` | No | — | SMTP username |

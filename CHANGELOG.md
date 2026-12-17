@@ -3,6 +3,23 @@
 All notable changes to Pocket Assist are listed here. The project follows
 [Semantic Versioning](https://semver.org/); versions before 1.0.0 were development milestones.
 
+## [1.0.1] - 2026-12-17
+
+Found while setting the app up for real, on a laptop behind Tailscale with a phone as the client.
+
+### Fixed
+- **The Docker image builds again.** `docker compose up --build` stopped with
+  `BETTER_AUTH_SECRET must be set…` because the build checked for a secret that only exists at
+  run time. Nothing changes for an image that is already running.
+
+### Documentation
+- Docker setup now says what tripped me up: email (SMTP) is required in the container,
+  `BETTER_AUTH_URL` needs the port when it is not 443, and a production copy should live in its
+  own clone, away from a development checkout.
+- New sections for backing up, restoring and updating to a new release.
+- How to generate VAPID keys without Node.js on the host.
+- HSTS advice corrected: `tailscale serve` cannot add headers.
+
 ## [1.0.0] - 2026-12-17
 
 The first version I consider complete enough to rely on. No new screens: this release is the
@@ -160,6 +177,7 @@ First public release. It bundles the first four development milestones.
 - Catch-up by entering current balances.
 - Three-step onboarding and the home screen.
 
+[1.0.1]: https://github.com/AbdallaM-Ibrahim/pocket-assist/releases/tag/v1.0.1
 [1.0.0]: https://github.com/AbdallaM-Ibrahim/pocket-assist/releases/tag/v1.0.0
 [0.6.0]: https://github.com/AbdallaM-Ibrahim/pocket-assist/releases/tag/v0.6.0
 [0.5.0]: https://github.com/AbdallaM-Ibrahim/pocket-assist/releases/tag/v0.5.0
