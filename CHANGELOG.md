@@ -3,6 +3,30 @@
 All notable changes to Pocket Assist are listed here. The project follows
 [Semantic Versioning](https://semver.org/); anything before 1.0.0 may still change shape.
 
+## [0.6.0] - 2026-12-17
+
+Reminders. This completes the feature set planned for 1.0.
+
+### Added
+- **Push notifications**, switched on per device under *More → Notifications*:
+  an evening "spent anything today?" check-in, bills and renewals a few days before and on the
+  day, card payments due, the end date of a certificate that backs a credit limit, and the weekly
+  recap on Friday. Each kind has its own switch; the check-in and recap times and the number of
+  days before a bill are yours to set.
+- **"Nothing today"**: one tap on the notification, or on Home in the evening, records a day with
+  no spending. It counts toward your weekly streak.
+- A "send a test notification" button, and a list of the devices that receive notifications.
+
+### Good to know
+- Notification text never contains an amount or a balance, because it shows on the lock screen.
+- A reminder is attempted once. If the server was down for more than twelve hours when it was
+  due, or the delivery fails, it is not sent late.
+- On iPhone and iPad, notifications only work after the app is added to the home screen.
+- The server needs a VAPID key pair (`pnpm exec web-push generate-vapid-keys`). Without one the
+  app works as before and says notifications are not set up.
+- Reminders are sent by the app itself every five minutes; set `NOTIFICATIONS_SCHEDULER=off` if
+  you run more than one copy.
+
 ## [0.5.0] - 2026-12-17
 
 Insights, a weekly recap and offline quick entry.
@@ -99,6 +123,7 @@ First public release. It bundles the first four development milestones.
 - Catch-up by entering current balances.
 - Three-step onboarding and the home screen.
 
+[0.6.0]: https://github.com/AbdallaM-Ibrahim/pocket-assist/releases/tag/v0.6.0
 [0.5.0]: https://github.com/AbdallaM-Ibrahim/pocket-assist/releases/tag/v0.5.0
 [0.4.1]: https://github.com/AbdallaM-Ibrahim/pocket-assist/releases/tag/v0.4.1
 [0.4.0]: https://github.com/AbdallaM-Ibrahim/pocket-assist/releases/tag/v0.4.0
