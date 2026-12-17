@@ -115,6 +115,17 @@ export const userSettings = pgTable("user_settings", {
   lastCelebratedStreakMilestone: integer("last_celebrated_streak_milestone")
     .notNull()
     .default(0),
+  notifyCheckIn: boolean("notify_check_in").notNull().default(true),
+  notifyCheckInTime: text("notify_check_in_time").notNull().default("21:00"),
+  notifyBills: boolean("notify_bills").notNull().default(true),
+  notifyBillsDaysBefore: integer("notify_bills_days_before")
+    .notNull()
+    .default(3),
+  notifyCardDue: boolean("notify_card_due").notNull().default(true),
+  notifyWeeklyRecap: boolean("notify_weekly_recap").notNull().default(true),
+  notifyWeeklyRecapTime: text("notify_weekly_recap_time")
+    .notNull()
+    .default("18:00"),
   createdAt: timestamp("created_at").defaultNow().notNull(),
   updatedAt: timestamp("updated_at")
     .defaultNow()
@@ -459,6 +470,78 @@ export const exchangeRate = pgTable(
   ],
 );
 
+export const pushSubscription = pgTable(
+  "push_subscriptions",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    userId: text("user_id")
+      .notNull()
+      .references(() => user.id, { onDelete: "cascade" }),
+    endpoint: text("endpoint").notNull().unique(),
+    p256dh: text("p256dh").notNull(),
+    auth: text("auth").notNull(),
+    userAgentLabel: text("user_agent_label").notNull().default("Browser"),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .defaultNow()
+      .notNull(),
+    lastSuccessAt: timestamp("last_success_at", { withTimezone: true }),
+    failureCount: integer("failure_count").notNull().default(0),
+  },
+  (table) => [index("push_subscriptions_user_id_idx").on(table.userId)],
+);
+
+export const notificationSentLog = pgTable(
+  "notification_sent_log",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    userId: text("user_id")
+      .notNull()
+      .references(() => user.id, { onDelete: "cascade" }),
+    kind: text("kind", {
+      enum: [
+        "check_in",
+        "bill",
+        "subscription",
+        "income",
+        "card_due",
+        "certificate_expiry",
+        "weekly_recap",
+      ],
+    }).notNull(),
+    dedupeKey: text("dedupe_key").notNull(),
+    status: text("status", {
+      enum: ["sent", "skipped_late"],
+    })
+      .notNull()
+      .default("sent"),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .defaultNow()
+      .notNull(),
+  },
+  (table) => [
+    uniqueIndex("notification_sent_log_user_kind_key_uidx").on(
+      table.userId,
+      table.kind,
+      table.dedupeKey,
+    ),
+    index("notification_sent_log_created_at_idx").on(table.createdAt),
+  ],
+);
+
+export const dailyCheckIn = pgTable(
+  "daily_check_ins",
+  {
+    userId: text("user_id")
+      .notNull()
+      .references(() => user.id, { onDelete: "cascade" }),
+    occurredOn: date("occurred_on", { mode: "string" }).notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .defaultNow()
+      .notNull(),
+  },
+  (table) => [primaryKey({ columns: [table.userId, table.occurredOn] })],
+);
+
 export type UserSettingsRow = typeof userSettings.$inferSelect;
 export type FinancialAccountRow = typeof financialAccount.$inferSelect;
 export type CategoryRow = typeof category.$inferSelect;
@@ -469,3 +552,6 @@ export type PeriodRow = typeof period.$inferSelect;
 export type PotEntryRow = typeof potEntry.$inferSelect;
 export type GoalRow = typeof goal.$inferSelect;
 export type CatchUpRow = typeof catchUp.$inferSelect;
+export type PushSubscriptionRow = typeof pushSubscription.$inferSelect;
+export type NotificationSentLogRow = typeof notificationSentLog.$inferSelect;
+export type DailyCheckInRow = typeof dailyCheckIn.$inferSelect;

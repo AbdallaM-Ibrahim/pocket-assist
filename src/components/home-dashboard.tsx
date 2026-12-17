@@ -17,12 +17,13 @@ import type { StreakSummary, WeeklyRecapSummary } from "@/domain/insights";
 import type {
   ApiAccountOption,
   ApiCelebrationsState,
+  ApiHomeCheckInState,
   ApiHomeRetentionData,
   ApiPlanSummary,
   ApiRate,
   ApiUpcomingItem,
 } from "@/lib/api-types";
-import { DATA_CHANGED_EVENT } from "@/lib/events";
+import { DATA_CHANGED_EVENT, notifyDataChanged } from "@/lib/events";
 import { cn } from "@/lib/utils";
 
 interface HomeDashboardProps {
@@ -33,6 +34,7 @@ interface HomeDashboardProps {
   initialWeeklyRecap: WeeklyRecapSummary;
   initialStreak: StreakSummary;
   initialCelebrations: ApiCelebrationsState;
+  initialCheckIn: ApiHomeCheckInState;
 }
 
 export function HomeDashboard({
@@ -43,6 +45,7 @@ export function HomeDashboard({
   initialWeeklyRecap,
   initialStreak,
   initialCelebrations,
+  initialCheckIn,
 }: HomeDashboardProps) {
   const t = useTranslations("home");
   const tInsights = useTranslations("insights");
@@ -58,6 +61,9 @@ export function HomeDashboard({
   const [streak, setStreak] = useState<StreakSummary>(initialStreak);
   const [celebrations, setCelebrations] =
     useState<ApiCelebrationsState>(initialCelebrations);
+  const [checkIn, setCheckIn] = useState<ApiHomeCheckInState>(initialCheckIn);
+  const [savingCheckIn, setSavingCheckIn] = useState(false);
+  const [checkInNotice, setCheckInNotice] = useState<string | null>(null);
   const [breakdownOpen, setBreakdownOpen] = useState(false);
   const abortRef = useRef<AbortController | null>(null);
 
@@ -93,6 +99,7 @@ export function HomeDashboard({
           setWeeklyRecap(ret.weeklyRecap);
           setStreak(ret.streak);
           setCelebrations(ret.celebrations);
+          setCheckIn(ret.checkIn);
         }
       }
     } catch (err) {
@@ -110,6 +117,29 @@ export function HomeDashboard({
       abortRef.current?.abort();
     };
   }, [reloadPlan]);
+
+  const handleNothingToday = useCallback(async () => {
+    setSavingCheckIn(true);
+    setCheckInNotice(null);
+    try {
+      const res = await fetch("/api/v1/check-ins", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ occurredOn: checkIn.todayIso }),
+      });
+      if (res.ok) {
+        setCheckIn((prev) => ({
+          ...prev,
+          hasCheckInToday: true,
+          showEveningPrompt: false,
+        }));
+        setCheckInNotice(t("checkInRecorded"));
+        notifyDataChanged();
+      }
+    } finally {
+      setSavingCheckIn(false);
+    }
+  }, [checkIn.todayIso, t]);
 
   const currency = plan.homeCurrency;
   const isIncomplete = plan.incomplete;
@@ -200,6 +230,37 @@ export function HomeDashboard({
             </div>
           )}
         </div>
+
+        {/* Evening one-tap "Nothing today" check-in */}
+        {checkIn.showEveningPrompt ? (
+          <Card className="border-border bg-muted/30">
+            <CardContent className="flex flex-wrap items-center justify-between gap-4 py-4">
+              <div className="min-w-0 flex-1 space-y-0.5">
+                <p className="text-sm font-medium text-foreground">
+                  {t("checkInPromptTitle")}
+                </p>
+                <p className="text-xs text-muted-foreground">
+                  {t("checkInPromptDescription")}
+                </p>
+              </div>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                disabled={!isOnline || savingCheckIn}
+                onClick={() => void handleNothingToday()}
+              >
+                {savingCheckIn
+                  ? t("checkInSaving")
+                  : t("checkInNothingToday")}
+              </Button>
+            </CardContent>
+          </Card>
+        ) : checkInNotice ? (
+          <p role="status" className="text-xs text-muted-foreground">
+            {checkInNotice}
+          </p>
+        ) : null}
 
         {/* Weekly recap card (Friday..Sunday until dismissed for the week) */}
         {weeklyRecap.showOnHome ? (

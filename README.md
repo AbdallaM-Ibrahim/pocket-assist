@@ -33,6 +33,9 @@ it shows anything as spendable, and it never asks you to backfill missed days.
 - **Hide amounts** with one tap when someone is looking at your screen.
 - **Installable PWA with offline quick entry** — add to your phone's home screen and log expenses
   or income offline; entries queue locally and sync automatically when you reconnect.
+- **Web Push notifications** — evening "spent today?" check-ins with one-tap "Nothing today",
+  upcoming bills, renewals, card due dates, certificate end dates, and Friday weekly recaps — with
+  no amounts or balances ever shown on lock screens.
 
 ## Installing on a phone & offline support
 
@@ -54,6 +57,21 @@ Pocket Assist ships a Web App Manifest (`/manifest.webmanifest`) and a service w
   Insights require a connection; Home and Insights show their last loaded timestamp while offline
   and disable actions that need a connection. API responses and authenticated HTML pages are never
   cached by the service worker.
+
+## Notifications
+
+Pocket Assist supports optional Web Push notifications:
+
+- **What you get:** an evening "spent anything today?" check-in (with **Add spending** and one-tap **Nothing today** actions), reminders ahead of and on the day for bills, subscriptions, expected income, and credit card payments, 14-day and 1-day reminders for credit-limit certificate end dates, and a Friday weekly recap when you had activity that week. Notification text never includes amounts, balances, or account numbers.
+- **Server setup (VAPID keys):** generate a key pair once with:
+  ```bash
+  pnpm exec web-push generate-vapid-keys
+  ```
+  Set `VAPID_PUBLIC_KEY`, `VAPID_PRIVATE_KEY`, and `VAPID_SUBJECT` (e.g. `mailto:you@example.com` or your `https://` origin) in `.env`. When these variables are omitted, the app runs normally without push notifications.
+- **How to enable:** open *More → Notifications* and tap **Enable notifications on this device**. Browser permission is requested only after you press that button.
+- **HTTPS requirement:** browsers require HTTPS (or `http://localhost` for local development) for service workers and Web Push.
+- **iPhone / iPad requirement:** on iOS and iPadOS, Web Push only works after adding Pocket Assist to your Home Screen (Safari → **Share** → **Add to Home Screen**) and opening the installed app.
+- **Scheduler switch:** an in-process scheduler checks for due notifications every 5 minutes under a PostgreSQL advisory lock. Set `NOTIFICATIONS_SCHEDULER=off` if you run multiple replicas or prefer an external trigger.
 
 ## How do I…
 
@@ -168,6 +186,10 @@ Both Postgres and the app bind to `127.0.0.1` by default (overridable via `POSTG
 | `SMTP_USER` | No | — | SMTP username |
 | `SMTP_PASS` | No | — | SMTP password |
 | `SMTP_FROM` | No | `Pocket Assist <noreply@example.com>` | Sender address for sign-in emails |
+| `VAPID_PUBLIC_KEY` | No | — | Web Push VAPID public key (omit VAPID vars to disable push) |
+| `VAPID_PRIVATE_KEY` | No | — | Web Push VAPID private key (kept server-side only) |
+| `VAPID_SUBJECT` | No | — | VAPID contact URI (`mailto:` or `https:`) |
+| `NOTIFICATIONS_SCHEDULER` | No | — | Set to `off` to disable the in-process notification scheduler |
 
 ## License
 

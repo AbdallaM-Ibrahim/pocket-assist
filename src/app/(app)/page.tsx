@@ -30,6 +30,7 @@ export default async function HomePage() {
       initialWeeklyRecap={retention.weeklyRecap}
       initialStreak={retention.streak}
       initialCelebrations={retention.celebrations}
+      initialCheckIn={retention.checkIn}
     />
   );
 }

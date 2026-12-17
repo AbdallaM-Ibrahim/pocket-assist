@@ -1,4 +1,4 @@
-import { ChevronRight, Coins, RefreshCw, Tag, Wallet } from "lucide-react";
+import { Bell, ChevronRight, Coins, RefreshCw, Tag, Wallet } from "lucide-react";
 import Link from "next/link";
 import { redirect } from "next/navigation";
 import { getTranslations } from "next-intl/server";
@@ -119,6 +119,30 @@ export default async function MorePage() {
                 </p>
                 <p className="text-xs text-muted-foreground">
                   {t("catchUpLinkDescription")}
+                </p>
+              </div>
+            </div>
+            <ChevronRight
+              className="size-4 shrink-0 text-muted-foreground rtl:rotate-180"
+              aria-hidden="true"
+            />
+          </Link>
+
+          <Link
+            href="/more/notifications"
+            className="flex items-center justify-between gap-4 px-6 py-4 transition-colors hover:bg-muted/50"
+          >
+            <div className="flex items-center gap-3">
+              <Bell
+                className="size-5 shrink-0 text-muted-foreground"
+                aria-hidden="true"
+              />
+              <div>
+                <p className="text-sm font-medium text-foreground">
+                  {t("notificationsLink")}
+                </p>
+                <p className="text-xs text-muted-foreground">
+                  {t("notificationsLinkDescription")}
                 </p>
               </div>
             </div>

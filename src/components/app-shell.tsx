@@ -16,7 +16,7 @@ import {
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { useTranslations } from "next-intl";
-import { useCallback, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 import { useHideAmounts } from "./hide-amounts-provider";
@@ -48,6 +48,22 @@ export function AppShell({
   const [quickEntryOpen, setQuickEntryOpen] = useState(false);
   const [liveAnnouncement, setLiveAnnouncement] = useState("");
   const clearTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const params = new URLSearchParams(window.location.search);
+    if (params.get("quickEntry") !== "1") return;
+    params.delete("quickEntry");
+    const nextSearch = params.toString();
+    const nextUrl = nextSearch
+      ? `${window.location.pathname}?${nextSearch}`
+      : window.location.pathname;
+    window.history.replaceState(null, "", nextUrl);
+    const frameId = requestAnimationFrame(() => {
+      setQuickEntryOpen(true);
+    });
+    return () => cancelAnimationFrame(frameId);
+  }, [pathname]);
 
   const announcePolite = useCallback((message: string) => {
     setLiveAnnouncement("");

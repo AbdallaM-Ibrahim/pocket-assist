@@ -16,6 +16,7 @@ import {
 import { useOfflineQueue } from "@/components/offline-provider";
 import { authClient } from "@/lib/auth-client";
 import { broadcastSessionEvent } from "@/lib/offline-store";
+import { unsubscribeCurrentDeviceBestEffort } from "@/lib/push-client";
 
 const emptySubscribe = () => () => {};
 
@@ -51,6 +52,8 @@ export function MoreSettings({
     }
     setSigningOut(true);
     try {
+      // Best-effort push unsubscribe for this device (bounded timeout, never blocks sign-out).
+      await unsubscribeCurrentDeviceBestEffort();
       // O4: Sign out first; if sign-out fails nothing is deleted.
       const result = await authClient.signOut();
       if (result?.error) {

@@ -175,7 +175,22 @@ Navigation: Home, Activity, Plan, Insights, More.
 
 ### Notifications (last milestone of v1)
 Web push: evening "spent today?" with one-tap "nothing today"; bills, card statement and renewals
-a few days before due; weekly recap.
+a few days before due; certificate end dates (14 days and 1 day before); Friday weekly recap.
+- **Lock-screen privacy:** notification text never includes amounts, balances, or account numbers
+  (bill and account names are allowed).
+- **At-most-once delivery:** a sent-log table unique on `(user_id, kind, dedupe_key)` is inserted
+  before sending, so restarts or retries never send duplicates.
+- **12-hour lateness rule:** notifications whose scheduled moment was missed by more than 12 hours
+  (e.g. server downtime) are recorded as skipped rather than sent late; daily check-ins are never
+  sent after local midnight.
+- **No-spend check-ins:** a "Nothing today" check-in (accepted for today or yesterday, idempotent)
+  counts as activity toward the weekly streak and suppresses that day's check-in notification. If a
+  transaction is later recorded on that day, the check-in is ignored from consideration without
+  deleting its row.
+- **Endpoint allowlist:** push subscriptions accept only `https://` URLs with no embedded
+  credentials whose host matches one of the four known push services (`fcm.googleapis.com`,
+  `*.push.services.mozilla.com`, `*.push.apple.com`, `*.notify.windows.com`), capped at 10 devices
+  per user.
 
 ## Later versions (not in v1)
 - Goals with costed items, target dates per goal, optional inflation, assigned assets.
