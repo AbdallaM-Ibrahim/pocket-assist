@@ -14,6 +14,7 @@ import {
 import { Amount } from "@/components/amount";
 import { AmountInput } from "@/components/amount-input";
 import { useHideAmounts } from "@/components/hide-amounts-provider";
+import { useOfflineQueue } from "@/components/offline-provider";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { ModalDialog } from "@/components/ui/modal-dialog";
@@ -39,6 +40,7 @@ import type {
   ApiTransactionPreview,
 } from "@/lib/api-types";
 import { notifyDataChanged } from "@/lib/events";
+import { loadQuickEntryCache, saveQuickEntryCache } from "@/lib/offline-store";
 
 interface QuickEntrySheetProps {
   open: boolean;
@@ -100,7 +102,9 @@ function QuickEntryForm({
   const router = useRouter();
   const locale = useLocale();
   const { hideAmounts } = useHideAmounts();
+  const { userId, isOnline, enqueueEntry, triggerReplay } = useOfflineQueue();
   const t = useTranslations("quickEntry");
+  const tOffline = useTranslations("offline");
   const tCommon = useTranslations("common");
   const tAmount = useTranslations("amount");
 
@@ -113,6 +117,10 @@ function QuickEntryForm({
   const rateInputId = useId();
 
   const [loading, setLoading] = useState(true);
+  const [usingOfflineCache, setUsingOfflineCache] = useState(false);
+  const [cachedSafeToSpendMinor, setCachedSafeToSpendMinor] = useState<
+    number | null
+  >(null);
   const [accounts, setAccounts] = useState<ApiAccountOption[]>([]);
   const [categories, setCategories] = useState<ApiCategory[]>([]);
   const [quickEntryIds, setQuickEntryIds] = useState<string[]>([]);
@@ -148,7 +156,45 @@ function QuickEntryForm({
 
   useEffect(() => {
     let cancelled = false;
+
+    async function loadFromCache(): Promise<boolean> {
+      const cached = await loadQuickEntryCache(userId);
+      if (cancelled || !cached || cached.accounts.length === 0) {
+        return false;
+      }
+      setUsingOfflineCache(true);
+      setAccounts(cached.accounts);
+      setHomeCurrency(cached.homeCurrency);
+      setCategories(cached.categories);
+      setQuickEntryIds(cached.quickEntryIds);
+      setRates([]);
+      setCachedSafeToSpendMinor(
+        cached.incomplete ? null : cached.safeToSpendMinor,
+      );
+      setServerToday(todayIso);
+      setDateStr(todayIso);
+
+      const defaultAcc =
+        cached.accounts.find((a) => a.id === cached.lastUsedAccountId)?.id ??
+        cached.accounts[0]?.id ??
+        "";
+      setAccountId(defaultAcc);
+      const secondAcc =
+        cached.accounts.find((a) => a.id !== defaultAcc)?.id ?? "";
+      setDestinationAccountId(secondAcc);
+      return true;
+    }
+
     async function load() {
+      if (typeof navigator !== "undefined" && !navigator.onLine) {
+        const ok = await loadFromCache();
+        if (!cancelled) {
+          if (!ok) setError(tOffline("noCachedData"));
+          setLoading(false);
+        }
+        return;
+      }
+
       try {
         const [accRes, catRes, txRes, rateRes, planRes] = await Promise.all([
           fetch("/api/v1/accounts?view=options"),
@@ -161,7 +207,10 @@ function QuickEntryForm({
         if (cancelled) return;
 
         if (!accRes.ok || !catRes.ok) {
-          setError(tCommon("errorGeneric"));
+          const ok = await loadFromCache();
+          if (!cancelled && !ok) {
+            setError(tCommon("errorGeneric"));
+          }
           setLoading(false);
           return;
         }
@@ -186,6 +235,7 @@ function QuickEntryForm({
 
         if (cancelled) return;
 
+        setUsingOfflineCache(false);
         setAccounts(accData.accounts);
         setHomeCurrency(accData.homeCurrency);
         setCategories(catData.categories);
@@ -194,6 +244,9 @@ function QuickEntryForm({
         if (planData) {
           setServerToday(planData.todayIso);
           setDateStr(planData.todayIso);
+          setCachedSafeToSpendMinor(
+            planData.incomplete ? null : planData.safeToSpendMinor,
+          );
         }
 
         const defaultAcc =
@@ -204,9 +257,24 @@ function QuickEntryForm({
         const secondAcc =
           accData.accounts.find((a) => a.id !== defaultAcc)?.id ?? "";
         setDestinationAccountId(secondAcc);
+
+        // Cache last known options + safe-to-spend for offline quick entry.
+        void saveQuickEntryCache({
+          userId,
+          updatedAt: new Date().toISOString(),
+          homeCurrency: accData.homeCurrency,
+          todayIso: planData?.todayIso ?? todayIso,
+          accounts: accData.accounts,
+          categories: catData.categories,
+          quickEntryIds: catData.quickEntryIds,
+          lastUsedAccountId: txData.lastUsedAccountId,
+          safeToSpendMinor: planData?.safeToSpendMinor ?? null,
+          incomplete: planData?.incomplete ?? true,
+        });
       } catch {
-        if (!cancelled) {
-          setError(tCommon("errorGeneric"));
+        const ok = await loadFromCache();
+        if (!cancelled && !ok) {
+          setError(tOffline("noCachedData"));
         }
       } finally {
         if (!cancelled) {
@@ -218,7 +286,7 @@ function QuickEntryForm({
     return () => {
       cancelled = true;
     };
-  }, [tCommon]);
+  }, [tCommon, tOffline, todayIso, userId]);
 
   const activeAccount = useMemo(
     () => accounts.find((a) => a.id === accountId) ?? accounts[0] ?? null,
@@ -313,6 +381,8 @@ function QuickEntryForm({
   const previewRequest = useMemo(() => {
     if (
       loading ||
+      !isOnline ||
+      usingOfflineCache ||
       !activeAccount ||
       parsedAmountMinor <= 0 ||
       (type !== "expense" && type !== "transfer")
@@ -341,6 +411,8 @@ function QuickEntryForm({
     return { key: JSON.stringify(body), body };
   }, [
     loading,
+    isOnline,
+    usingOfflineCache,
     activeAccount,
     destAccount,
     type,
@@ -607,6 +679,10 @@ function QuickEntryForm({
     }
 
     if (type === "transfer") {
+      if (!isOnline || usingOfflineCache) {
+        setError(tOffline("transferNeedsConnection"));
+        return;
+      }
       if (!destAccount || destAccount.id === activeAccount.id) {
         setError(t("validationTransferAccounts"));
         return;
@@ -652,7 +728,39 @@ function QuickEntryForm({
     }
 
     setSubmitting(true);
+    const saveOffline = async () => {
+      if (type === "transfer") {
+        setError(tOffline("transferNeedsConnection"));
+        return;
+      }
+      await enqueueEntry({
+        id: entryId,
+        userId,
+        accountId: activeAccount.id,
+        type,
+        amountMinor,
+        currency,
+        categoryId: selectedCategoryId || null,
+        occurredOn: dateStr,
+        note: note.trim() || null,
+        createdAt: new Date().toISOString(),
+        status: "pending",
+        lastError: null,
+        lastStatus: null,
+      });
+      onAnnounce(tOffline("savedLocallyStatus"));
+      onClose();
+    };
+
     try {
+      if (
+        type !== "transfer" &&
+        (!isOnline || (typeof navigator !== "undefined" && !navigator.onLine))
+      ) {
+        await saveOffline();
+        return;
+      }
+
       // F5: Send only local calendar date `occurredOn`; server sets ordering instant.
       const response = await fetch("/api/v1/transactions", {
         method: "POST",
@@ -678,10 +786,15 @@ function QuickEntryForm({
 
       onAnnounce(t("savedStatus"));
       notifyDataChanged();
+      void triggerReplay();
       router.refresh();
       onClose();
     } catch {
-      setError(tCommon("errorGeneric"));
+      if (type !== "transfer") {
+        await saveOffline();
+        return;
+      }
+      setError(tOffline("transferNeedsConnection"));
     } finally {
       setSubmitting(false);
     }
@@ -723,6 +836,28 @@ function QuickEntryForm({
       >
         {dialogAnnouncement}
       </div>
+
+      {/* Offline cache notice (never shows a fake preview when offline) */}
+      {!isOnline || usingOfflineCache ? (
+        <div
+          role="status"
+          className="space-y-1 rounded-xl border border-border bg-muted/50 px-3.5 py-2.5 text-xs text-muted-foreground"
+        >
+          <p>{tOffline("usingCachedOptions")}</p>
+          {cachedSafeToSpendMinor !== null ? (
+            <p className="font-medium text-foreground">
+              {tOffline.rich("lastKnownSafeToSpend", {
+                amount: () => (
+                  <Amount
+                    minorUnits={cachedSafeToSpendMinor}
+                    currency={homeCurrency}
+                  />
+                ),
+              })}
+            </p>
+          ) : null}
+        </div>
+      ) : null}
 
       {/* Amount readout */}
       <div className="rounded-xl border border-border bg-muted/40 px-4 py-3 text-center">
@@ -820,23 +955,28 @@ function QuickEntryForm({
               {t("typeLabel")}
             </legend>
             <div className="grid grid-cols-3 gap-2">
-              {(["expense", "income", "transfer"] as const).map((item) => (
-                <Button
-                  key={item}
-                  type="button"
-                  size="sm"
-                  variant={type === item ? "default" : "outline"}
-                  aria-pressed={type === item}
-                  onClick={() => {
-                    setType(item);
-                    setSelectedCategoryId("");
-                    setOverspendConfirmed(false);
-                    setError(null);
-                  }}
-                >
-                  {t(item)}
-                </Button>
-              ))}
+              {(["expense", "income", "transfer"] as const).map((item) => {
+                const disabledOffline =
+                  item === "transfer" && (!isOnline || usingOfflineCache);
+                return (
+                  <Button
+                    key={item}
+                    type="button"
+                    size="sm"
+                    variant={type === item ? "default" : "outline"}
+                    aria-pressed={type === item}
+                    disabled={disabledOffline}
+                    onClick={() => {
+                      setType(item);
+                      setSelectedCategoryId("");
+                      setOverspendConfirmed(false);
+                      setError(null);
+                    }}
+                  >
+                    {t(item)}
+                  </Button>
+                );
+              })}
             </div>
           </fieldset>
 

@@ -1,6 +1,10 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
-import { getTodayInTimeZone, timeZoneSchema } from "@/domain/dates";
+import {
+  getTodayInTimeZone,
+  isValidIsoWeekKey,
+  timeZoneSchema,
+} from "@/domain/dates";
 import {
   currencyCodeSchema,
   nonNegativeAmountMinorSchema,
@@ -24,6 +28,27 @@ const updateSettingsSchema = z
     timezone: timeZoneSchema.optional(),
     hideAmounts: z.boolean().optional(),
     minimumMonthlySavingMinor: nonNegativeAmountMinorSchema.optional(),
+    dismissedRecapWeek: z
+      .string()
+      .refine(isValidIsoWeekKey, "Invalid ISO week key (expected YYYY-Www)")
+      .nullable()
+      .optional(),
+    lastCelebratedGoalMilestone: z
+      .number()
+      .int()
+      .refine(
+        (v) => v === 0 || v === 25 || v === 50 || v === 75 || v === 100,
+        "Invalid goal milestone",
+      )
+      .optional(),
+    lastCelebratedStreakMilestone: z
+      .number()
+      .int()
+      .refine(
+        (v) => v === 0 || v === 4 || v === 12 || v === 26 || v === 52,
+        "Invalid streak milestone",
+      )
+      .optional(),
   })
   .strict();
 
@@ -52,6 +77,9 @@ export async function GET() {
       hideAmounts: settings.hideAmounts,
       minimumMonthlySavingMinor: settings.minimumMonthlySavingMinor,
       lastCatchUpAt: settings.lastCatchUpAt?.toISOString() ?? null,
+      dismissedRecapWeek: settings.dismissedRecapWeek,
+      lastCelebratedGoalMilestone: settings.lastCelebratedGoalMilestone,
+      lastCelebratedStreakMilestone: settings.lastCelebratedStreakMilestone,
     },
   });
 }
@@ -90,6 +118,10 @@ export async function PATCH(request: Request) {
       hideAmounts: result.settings.hideAmounts,
       minimumMonthlySavingMinor: result.settings.minimumMonthlySavingMinor,
       lastCatchUpAt: result.settings.lastCatchUpAt?.toISOString() ?? null,
+      dismissedRecapWeek: result.settings.dismissedRecapWeek,
+      lastCelebratedGoalMilestone: result.settings.lastCelebratedGoalMilestone,
+      lastCelebratedStreakMilestone:
+        result.settings.lastCelebratedStreakMilestone,
     },
     clearedCustomRateAccounts: result.clearedCustomRateAccounts,
   });

@@ -108,6 +108,13 @@ export const userSettings = pgTable("user_settings", {
   onboardingCompletedAt: timestamp("onboarding_completed_at", {
     withTimezone: true,
   }),
+  dismissedRecapWeek: text("dismissed_recap_week"),
+  lastCelebratedGoalMilestone: integer("last_celebrated_goal_milestone")
+    .notNull()
+    .default(0),
+  lastCelebratedStreakMilestone: integer("last_celebrated_streak_milestone")
+    .notNull()
+    .default(0),
   createdAt: timestamp("created_at").defaultNow().notNull(),
   updatedAt: timestamp("updated_at")
     .defaultNow()

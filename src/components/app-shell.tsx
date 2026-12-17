@@ -2,8 +2,11 @@
 
 import {
   Activity,
+  AlertTriangle,
   BarChart3,
   CalendarClock,
+  CloudOff,
+  Clock,
   Eye,
   EyeOff,
   Home,
@@ -17,6 +20,7 @@ import { useCallback, useRef, useState, type ReactNode } from "react";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 import { useHideAmounts } from "./hide-amounts-provider";
+import { useOfflineQueue } from "./offline-provider";
 import { QuickEntrySheet } from "./quick-entry-sheet";
 
 const NAV_ITEMS = [
@@ -39,6 +43,8 @@ export function AppShell({
   const tNav = useTranslations("nav");
   const tHeader = useTranslations("header");
   const { hideAmounts, isUpdating, toggleHideAmounts } = useHideAmounts();
+  const { isOnline, pendingCount, attentionCount, openQueueModal } =
+    useOfflineQueue();
   const [quickEntryOpen, setQuickEntryOpen] = useState(false);
   const [liveAnnouncement, setLiveAnnouncement] = useState("");
   const clearTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -116,27 +122,67 @@ export function AppShell({
           >
             {tApp("name")}
           </Link>
-          <Button
-            type="button"
-            variant="ghost"
-            size="sm"
-            onClick={toggleHideAmounts}
-            disabled={isUpdating}
-            aria-pressed={hideAmounts}
-            aria-label={
-              hideAmounts ? tHeader("showAmounts") : tHeader("hideAmounts")
-            }
-            className="gap-2 text-muted-foreground hover:text-foreground"
-          >
-            {hideAmounts ? (
-              <Eye className="size-4" aria-hidden="true" />
-            ) : (
-              <EyeOff className="size-4" aria-hidden="true" />
-            )}
-            <span className="hidden sm:inline">
-              {hideAmounts ? tHeader("showAmounts") : tHeader("hideAmounts")}
-            </span>
-          </Button>
+          <div className="flex items-center gap-2">
+            {!isOnline ? (
+              <span
+                role="status"
+                className="inline-flex items-center gap-1.5 rounded-full border border-border bg-muted px-2.5 py-1 text-xs font-medium text-muted-foreground"
+              >
+                <CloudOff className="size-3.5" aria-hidden="true" />
+                <span>{tHeader("offlineBadge")}</span>
+              </span>
+            ) : null}
+
+            {attentionCount > 0 ? (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={openQueueModal}
+                className="gap-1.5 border-destructive/40 text-xs text-destructive hover:bg-destructive/10"
+              >
+                <AlertTriangle className="size-3.5" aria-hidden="true" />
+                <span>
+                  {tHeader("needsAttentionBadge", { count: attentionCount })}
+                </span>
+              </Button>
+            ) : pendingCount > 0 ? (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={openQueueModal}
+                className="gap-1.5 text-xs text-muted-foreground"
+              >
+                <Clock className="size-3.5" aria-hidden="true" />
+                <span>
+                  {tHeader("pendingSyncBadge", { count: pendingCount })}
+                </span>
+              </Button>
+            ) : null}
+
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              onClick={toggleHideAmounts}
+              disabled={isUpdating}
+              aria-pressed={hideAmounts}
+              aria-label={
+                hideAmounts ? tHeader("showAmounts") : tHeader("hideAmounts")
+              }
+              className="gap-2 text-muted-foreground hover:text-foreground"
+            >
+              {hideAmounts ? (
+                <Eye className="size-4" aria-hidden="true" />
+              ) : (
+                <EyeOff className="size-4" aria-hidden="true" />
+              )}
+              <span className="hidden sm:inline">
+                {hideAmounts ? tHeader("showAmounts") : tHeader("hideAmounts")}
+              </span>
+            </Button>
+          </div>
         </header>
 
         <main className="mx-auto w-full max-w-3xl flex-1 px-4 pt-8 pb-32 md:px-8 md:py-10">

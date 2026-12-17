@@ -13,6 +13,7 @@ import {
   CardHeader,
   CardTitle,
 } from "@/components/ui/card";
+import { useOfflineQueue } from "@/components/offline-provider";
 import { authClient } from "@/lib/auth-client";
 
 const emptySubscribe = () => () => {};
@@ -26,6 +27,9 @@ export function MoreSettings({
 }) {
   const router = useRouter();
   const t = useTranslations("more");
+  const tOffline = useTranslations("offline");
+  const tCommon = useTranslations("common");
+  const { entries: offlineEntries, clearUserOfflineData } = useOfflineQueue();
   const { theme, setTheme } = useTheme();
   const mounted = useSyncExternalStore(
     emptySubscribe,
@@ -33,14 +37,20 @@ export function MoreSettings({
     () => false,
   );
   const [signingOut, setSigningOut] = useState(false);
+  const [confirmClearPending, setConfirmClearPending] = useState(false);
   const [signOutError, setSignOutError] = useState<string | null>(null);
 
   const activeTheme = mounted ? theme : undefined;
 
-  async function handleSignOut() {
+  async function handleSignOut(confirmedClear = false) {
     setSignOutError(null);
+    if (offlineEntries.length > 0 && !confirmedClear) {
+      setConfirmClearPending(true);
+      return;
+    }
     setSigningOut(true);
     try {
+      await clearUserOfflineData();
       const result = await authClient.signOut();
       if (result?.error) {
         setSignOutError(t("signOutError"));
@@ -112,15 +122,48 @@ export function MoreSettings({
               {signOutError}
             </p>
           ) : null}
-          <Button
-            type="button"
-            variant="outline"
-            onClick={handleSignOut}
-            disabled={signingOut}
-          >
-            <LogOut className="size-4" aria-hidden="true" />
-            <span>{signingOut ? t("signingOut") : t("signOut")}</span>
-          </Button>
+          {confirmClearPending && offlineEntries.length > 0 ? (
+            <div
+              role="alert"
+              className="space-y-3 rounded-xl border border-destructive/40 bg-destructive/10 p-3.5 text-sm"
+            >
+              <p className="text-destructive">
+                {tOffline("signOutPendingWarning", {
+                  count: offlineEntries.length,
+                })}
+              </p>
+              <div className="flex flex-wrap gap-2">
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="destructive"
+                  onClick={() => void handleSignOut(true)}
+                  disabled={signingOut}
+                >
+                  {tOffline("signOutConfirmClear")}
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  onClick={() => setConfirmClearPending(false)}
+                  disabled={signingOut}
+                >
+                  {tCommon("cancel")}
+                </Button>
+              </div>
+            </div>
+          ) : (
+            <Button
+              type="button"
+              variant="outline"
+              onClick={() => void handleSignOut(false)}
+              disabled={signingOut}
+            >
+              <LogOut className="size-4" aria-hidden="true" />
+              <span>{signingOut ? t("signingOut") : t("signOut")}</span>
+            </Button>
+          )}
         </CardContent>
       </Card>
     </div>

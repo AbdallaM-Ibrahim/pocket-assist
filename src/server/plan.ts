@@ -916,6 +916,9 @@ export const executeSalaryPaydayTx: SalaryPaydayExecutor = async (params) => {
     minimumMonthlySavingMinor,
     lastCatchUpAt: null,
     onboardingCompletedAt: null,
+    dismissedRecapWeek: null,
+    lastCelebratedGoalMilestone: 0,
+    lastCelebratedStreakMilestone: 0,
     createdAt: new Date(),
     updatedAt: new Date(),
   };

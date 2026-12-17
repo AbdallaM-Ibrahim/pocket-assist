@@ -237,3 +237,106 @@ export function getTodayInTimeZone(
 ): string {
   return toLocalIsoDateInTimeZone(now, timeZone);
 }
+
+export interface IsoWeekBounds {
+  weekKey: string;
+  isoYear: number;
+  isoWeek: number;
+  /** 1 = Monday .. 7 = Sunday */
+  isoWeekday: number;
+  mondayIso: string;
+  sundayIso: string;
+}
+
+/**
+ * Computes ISO 8601 week bounds and key (`YYYY-Www`) for a valid YYYY-MM-DD date.
+ */
+export function getIsoWeekBounds(isoDate: string): IsoWeekBounds {
+  if (!isValidIsoDate(isoDate)) {
+    throw new RangeError(`Invalid ISO date: ${isoDate}`);
+  }
+  const year = Number(isoDate.slice(0, 4));
+  const month = Number(isoDate.slice(5, 7));
+  const day = Number(isoDate.slice(8, 10));
+
+  const d = new Date(Date.UTC(year, month - 1, day));
+  const jsDay = d.getUTCDay(); // 0 = Sun, 1 = Mon, ..., 6 = Sat
+  const isoWeekday = jsDay === 0 ? 7 : jsDay;
+
+  const mondayIso = addCalendarDays(isoDate, -(isoWeekday - 1));
+  const sundayIso = addCalendarDays(mondayIso, 6);
+
+  // ISO week year is the year of the Thursday of this week.
+  const thursdayIso = addCalendarDays(mondayIso, 3);
+  const isoYear = Number(thursdayIso.slice(0, 4));
+
+  // Week 1 is the week containing January 4th of `isoYear`.
+  const jan4 = `${String(isoYear).padStart(4, "0")}-01-04`;
+  const jan4Date = new Date(Date.UTC(isoYear, 0, 4));
+  const jan4JsDay = jan4Date.getUTCDay();
+  const jan4IsoWeekday = jan4JsDay === 0 ? 7 : jan4JsDay;
+  const week1Monday = addCalendarDays(jan4, -(jan4IsoWeekday - 1));
+
+  const daysSinceWeek1Monday = diffCalendarDays(week1Monday, mondayIso);
+  const isoWeek = Math.floor(daysSinceWeek1Monday / 7) + 1;
+  const weekKey = `${String(isoYear).padStart(4, "0")}-W${String(isoWeek).padStart(2, "0")}`;
+
+  return {
+    weekKey,
+    isoYear,
+    isoWeek,
+    isoWeekday,
+    mondayIso,
+    sundayIso,
+  };
+}
+
+export function getIsoWeekKey(isoDate: string): string {
+  return getIsoWeekBounds(isoDate).weekKey;
+}
+
+export function isValidIsoWeekKey(value: string): boolean {
+  return /^\d{4}-W(?:0[1-9]|[1-4]\d|5[0-3])$/.test(value);
+}
+
+/**
+ * Returns chronological month-end dates for up to `maxMonths` months ending at
+ * `todayIso` (the final point is `todayIso` itself for the current month).
+ * If `earliestDate` is provided, stops once the month containing `earliestDate`
+ * is reached (always returning at least 1 point: `todayIso`).
+ */
+export function getMonthEndPoints(
+  todayIso: string,
+  maxMonths: number = 12,
+  earliestDate?: string | null,
+): string[] {
+  if (!isValidIsoDate(todayIso)) {
+    throw new RangeError(`Invalid ISO date: ${todayIso}`);
+  }
+  const limit = Math.max(1, Math.min(24, maxMonths));
+  const pointsDesc: string[] = [todayIso];
+
+  let year = Number(todayIso.slice(0, 4));
+  let month = Number(todayIso.slice(5, 7));
+
+  const earliestYm =
+    earliestDate && isValidIsoDate(earliestDate)
+      ? earliestDate.slice(0, 7)
+      : null;
+
+  for (let i = 1; i < limit; i++) {
+    const currentYm = `${String(year).padStart(4, "0")}-${String(month).padStart(2, "0")}`;
+    if (earliestYm && currentYm <= earliestYm) {
+      break;
+    }
+    month -= 1;
+    if (month === 0) {
+      month = 12;
+      year -= 1;
+    }
+    const lastDay = daysInMonth(year, month);
+    pointsDesc.push(formatYmd(year, month, lastDay));
+  }
+
+  return pointsDesc.reverse();
+}

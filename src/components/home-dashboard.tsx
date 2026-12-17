@@ -1,15 +1,21 @@
 "use client";
 
+import { Flame } from "lucide-react";
 import Link from "next/link";
 import { useTranslations } from "next-intl";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Amount } from "@/components/amount";
+import { CelebrationBanner } from "@/components/celebration-banner";
 import { HomeUpcoming } from "@/components/home-upcoming";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { ModalDialog } from "@/components/ui/modal-dialog";
+import { WeeklyRecapCard } from "@/components/weekly-recap-card";
+import type { StreakSummary, WeeklyRecapSummary } from "@/domain/insights";
 import type {
   ApiAccountOption,
+  ApiCelebrationsState,
+  ApiInsightsData,
   ApiPlanSummary,
   ApiRate,
   ApiUpcomingItem,
@@ -22,6 +28,9 @@ interface HomeDashboardProps {
   initialUpcoming: ApiUpcomingItem[];
   accounts: ApiAccountOption[];
   rates: ApiRate[];
+  initialWeeklyRecap: WeeklyRecapSummary;
+  initialStreak: StreakSummary;
+  initialCelebrations: ApiCelebrationsState;
 }
 
 export function HomeDashboard({
@@ -29,10 +38,18 @@ export function HomeDashboard({
   initialUpcoming,
   accounts,
   rates,
+  initialWeeklyRecap,
+  initialStreak,
+  initialCelebrations,
 }: HomeDashboardProps) {
   const t = useTranslations("home");
 
   const [plan, setPlan] = useState<ApiPlanSummary>(initialPlan);
+  const [weeklyRecap, setWeeklyRecap] =
+    useState<WeeklyRecapSummary>(initialWeeklyRecap);
+  const [streak, setStreak] = useState<StreakSummary>(initialStreak);
+  const [celebrations, setCelebrations] =
+    useState<ApiCelebrationsState>(initialCelebrations);
   const [breakdownOpen, setBreakdownOpen] = useState(false);
   const abortRef = useRef<AbortController | null>(null);
 
@@ -41,11 +58,23 @@ export function HomeDashboard({
     const controller = new AbortController();
     abortRef.current = controller;
     try {
-      const res = await fetch("/api/v1/plan", { signal: controller.signal });
-      if (!res.ok || controller.signal.aborted) return;
-      const data = (await res.json()) as ApiPlanSummary;
+      const [planRes, insightsRes] = await Promise.all([
+        fetch("/api/v1/plan", { signal: controller.signal }),
+        fetch("/api/v1/insights", { signal: controller.signal }),
+      ]);
       if (controller.signal.aborted) return;
-      setPlan(data);
+      if (planRes.ok) {
+        const data = (await planRes.json()) as ApiPlanSummary;
+        if (!controller.signal.aborted) setPlan(data);
+      }
+      if (insightsRes.ok) {
+        const ins = (await insightsRes.json()) as ApiInsightsData;
+        if (!controller.signal.aborted) {
+          setWeeklyRecap(ins.weeklyRecap);
+          setStreak(ins.streak);
+          setCelebrations(ins.celebrations);
+        }
+      }
     } catch (err) {
       if (err instanceof DOMException && err.name === "AbortError") return;
     }
@@ -126,9 +155,40 @@ export function HomeDashboard({
                       ? t("daysToSalary", { days: plan.daysUntilSalary })
                       : t("lateSalaryTitle", { days: -plan.daysUntilSalary })}
               </span>
+              {streak.currentWeeks > 0 ? (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <Link
+                    href="/insights"
+                    className="inline-flex items-center gap-1 text-muted-foreground transition-colors hover:text-foreground"
+                  >
+                    <Flame className="size-3.5" aria-hidden="true" />
+                    <span>{t("streakQuiet", { weeks: streak.currentWeeks })}</span>
+                  </Link>
+                </>
+              ) : null}
             </div>
           )}
         </div>
+
+        {/* Milestone celebration banner (goal 25/50/75/100%, streak 4/12/26/52w) */}
+        <CelebrationBanner
+          celebrations={celebrations}
+          onDismissed={() => void reloadPlan()}
+        />
+
+        {/* Weekly recap card (Friday..Sunday until dismissed for the week) */}
+        {weeklyRecap.showOnHome ? (
+          <WeeklyRecapCard
+            recap={weeklyRecap}
+            streak={streak}
+            homeCurrency={currency}
+            dismissible
+            onDismissed={() =>
+              setWeeklyRecap((prev) => ({ ...prev, showOnHome: false }))
+            }
+          />
+        ) : null}
 
         {/* Overspend goal-days notice */}
         {isOverspent ? (

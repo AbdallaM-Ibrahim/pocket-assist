@@ -1,23 +1,14 @@
-import { getTranslations } from "next-intl/server";
-import {
-  Card,
-  CardDescription,
-  CardHeader,
-  CardTitle,
-} from "@/components/ui/card";
+import { redirect } from "next/navigation";
+import { InsightsDashboard } from "@/components/insights-dashboard";
+import { getSessionUser } from "@/server/api-auth";
+import { getInsightsData } from "@/server/insights";
 
 export default async function InsightsPage() {
-  const t = await getTranslations("insights");
+  const user = await getSessionUser();
+  if (!user) {
+    redirect("/sign-in");
+  }
 
-  return (
-    <div className="space-y-6">
-      <h1 className="text-2xl font-semibold tracking-tight">{t("title")}</h1>
-      <Card>
-        <CardHeader>
-          <CardTitle>{t("title")}</CardTitle>
-          <CardDescription>{t("placeholder")}</CardDescription>
-        </CardHeader>
-      </Card>
-    </div>
-  );
+  const data = await getInsightsData(user.id);
+  return <InsightsDashboard initialData={data} />;
 }

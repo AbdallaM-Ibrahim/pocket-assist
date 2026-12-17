@@ -29,6 +29,9 @@ export interface UserSettingsPatch {
   timezone?: string;
   hideAmounts?: boolean;
   minimumMonthlySavingMinor?: number;
+  dismissedRecapWeek?: string | null;
+  lastCelebratedGoalMilestone?: number;
+  lastCelebratedStreakMilestone?: number;
 }
 
 export function resolveEffectiveTimeZone(timezone: string | null): string {
@@ -223,6 +226,16 @@ export async function updateUserSettings(
     }
     if (patch.minimumMonthlySavingMinor !== undefined) {
       updates.minimumMonthlySavingMinor = patch.minimumMonthlySavingMinor;
+    }
+    if (patch.dismissedRecapWeek !== undefined) {
+      updates.dismissedRecapWeek = patch.dismissedRecapWeek;
+    }
+    if (patch.lastCelebratedGoalMilestone !== undefined) {
+      updates.lastCelebratedGoalMilestone = patch.lastCelebratedGoalMilestone;
+    }
+    if (patch.lastCelebratedStreakMilestone !== undefined) {
+      updates.lastCelebratedStreakMilestone =
+        patch.lastCelebratedStreakMilestone;
     }
 
     if (patch.activeCurrencies !== undefined) {

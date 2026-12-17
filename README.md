@@ -27,7 +27,29 @@ it shows anything as spendable, and it never asks you to backfill missed days.
   arrived in your local account each month.
 - **One savings goal** with a projected finish date, and a "can I afford it?" check before big
   purchases.
+- **Insights, weekly recap and streaks** — spending by category compared to prior periods, savings
+  rate per period, net worth over time, live goal what-if projections, a weekly recap card, and a
+  quiet weekly streak.
 - **Hide amounts** with one tap when someone is looking at your screen.
+- **Installable PWA with offline quick entry** — add to your phone's home screen and log expenses
+  or income offline; entries queue locally and sync automatically when you reconnect.
+
+## Installing on a phone & offline support
+
+Pocket Assist ships a Web App Manifest (`/manifest.webmanifest`) and a service worker (`/sw.js`):
+
+- **HTTPS (or `localhost`) is required:** browsers only allow installing a PWA and registering a
+  service worker over HTTPS (or `http://localhost` for local testing). In production, serve Pocket
+  Assist behind an HTTPS reverse proxy such as `tailscale serve`, Caddy, or Nginx.
+- **Installing on iPhone / iPad (Safari):** open your Pocket Assist URL in Safari, tap the **Share**
+  button, and choose **Add to Home Screen**.
+- **Installing on Android (Chrome / Edge / Firefox):** open your Pocket Assist URL, open the browser
+  menu, and tap **Install app** or **Add to Home screen**.
+- **What works offline:** **Quick entry** for expenses and income. While offline, Quick entry uses
+  your last synced accounts, categories, and safe-to-spend reference, saves new entries to IndexedDB
+  on your device, and replays them in order when you return online or reopen the app. Transfers,
+  Activity, Plan, and Insights require a connection. API responses and authenticated pages with your
+  balances are never cached by the service worker.
 
 ## How do I…
 
