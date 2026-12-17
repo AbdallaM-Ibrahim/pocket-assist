@@ -31,6 +31,7 @@ function makeUpcoming(overrides: Partial<UpcomingItem> = {}): UpcomingItem {
     defaultAccountId: null,
     categoryId: null,
     isVariable: false,
+    startsPeriod: false,
     ...overrides,
   };
 }

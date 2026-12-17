@@ -159,7 +159,9 @@ export function InsightsDashboard({ initialData }: InsightsDashboardProps) {
                   />
                 </strong>
               </span>
-              {data.categorySpending.previousPeriodCount > 0 ? (
+              {data.categorySpending.window.isFallback30Days ? (
+                <span>· {t("categoryFallbackComparisonNote")}</span>
+              ) : data.categorySpending.previousPeriodCount > 0 ? (
                 <span>
                   ·{" "}
                   {t("categoryVsAvg", {
@@ -401,6 +403,7 @@ export function InsightsDashboard({ initialData }: InsightsDashboardProps) {
                   </label>
                   <AmountInput
                     id={whatIfInputId}
+                    currency={currency}
                     value={extraSavingInput}
                     placeholder={t("goalWhatIfPlaceholder")}
                     onChange={(e) => setExtraSavingInput(e.target.value)}

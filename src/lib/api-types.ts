@@ -146,6 +146,7 @@ export interface ApiPeriod {
   id: string;
   startDate: string;
   salaryTransactionId: string | null;
+  spendableBeforeMinor: number | null;
   salaryAmountHomeMinor: number;
   billsReservedMinor: number;
   creditOwedMinor: number;
@@ -160,7 +161,10 @@ export interface ApiPeriod {
 
 export interface ApiPaydayPlan {
   period: ApiPeriod;
+  spendableBeforeMinor: number | null;
   salaryAmountHomeMinor: number;
+  salaryOriginalAmountMinor?: number | null;
+  salaryOriginalCurrency?: string | null;
   billsReservedMinor: number;
   creditOwedMinor: number;
   setAsidesMinor: number;

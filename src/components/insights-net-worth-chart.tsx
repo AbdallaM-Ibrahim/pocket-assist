@@ -110,8 +110,12 @@ export function InsightsNetWorthChart({
           </p>
         ) : null}
 
-        {!chart ? (
-          <p className="text-sm text-muted-foreground">{t("netWorthEmpty")}</p>
+        {!chart || netWorth.points.length < 2 ? (
+          <p className="text-sm text-muted-foreground">
+            {netWorth.points.length === 0
+              ? t("netWorthEmpty")
+              : t("netWorthNeedTwoPoints")}
+          </p>
         ) : (
           <>
             <div className="flex items-baseline justify-between gap-2 text-xs text-muted-foreground">

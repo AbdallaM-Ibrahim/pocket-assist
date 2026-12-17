@@ -28,6 +28,7 @@ import {
   resolveCurrencyPairRate,
 } from "@/domain/exchange";
 import {
+  exceedsMaxAmount,
   formatMoney,
   getCurrencyFractionDigits,
   minorUnitsToDecimalString,
@@ -42,10 +43,21 @@ import type {
 } from "@/lib/api-types";
 import { notifyDataChanged } from "@/lib/events";
 import {
+  createFreshEntryId,
+  prepareDraftForSave,
+  resolveRestorableDraft,
+} from "@/domain/quick-entry-draft";
+import {
   EXPECTED_USER_ID_HEADER,
+  listOfflineEntriesForUser,
   loadQuickEntryCache,
   saveQuickEntryCache,
 } from "@/lib/offline-store";
+import {
+  clearQuickEntryDraft,
+  loadQuickEntryDraft,
+  saveQuickEntryDraft,
+} from "@/lib/quick-entry-draft";
 
 interface QuickEntrySheetProps {
   open: boolean;
@@ -115,9 +127,11 @@ function QuickEntryForm({
   const tAmount = useTranslations("amount");
 
   const morePanelId = useId();
+  const topAccountSelectId = useId();
   const accountSelectId = useId();
   const toAccountSelectId = useId();
   const dateInputId = useId();
+  const dateErrorId = useId();
   const noteInputId = useId();
   const receivedInputId = useId();
   const rateInputId = useId();
@@ -158,15 +172,77 @@ function QuickEntryForm({
   // Milestone 4: Second-tap confirmation when entry makes safe-to-spend negative.
   const [overspendConfirmed, setOverspendConfirmed] = useState(false);
 
-  const [entryId] = useState<string>(() => crypto.randomUUID());
+  const [defaultAccountId, setDefaultAccountId] = useState<string>("");
+  const [draftRestored, setDraftRestored] = useState(false);
+  const [amountLimitHit, setAmountLimitHit] = useState(false);
+  const [dateTouched, setDateTouched] = useState(false);
+
+  const [entryId, setEntryId] = useState<string>(() =>
+    createFreshEntryId(() => crypto.randomUUID()),
+  );
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  const applyDraftIfPresent = useCallback(
+    (
+      availableAccounts: ApiAccountOption[],
+      availableCategories: ApiCategory[],
+      fallbackAccountId: string,
+      today: string,
+      queuedEntryIds: ReadonlySet<string>,
+    ) => {
+      const decision = resolveRestorableDraft({
+        draft: loadQuickEntryDraft(userId),
+        queuedEntryIds,
+        todayIso: today,
+      });
+      if (decision.status === "discard_queued") {
+        clearQuickEntryDraft(userId);
+        return;
+      }
+      if (decision.status !== "restore") return;
+
+      const { draft, entryId: restoredId } = decision;
+      setEntryId(restoredId);
+      setType(draft.type);
+      setAmountInput(draft.amountInput);
+      const validAccId =
+        availableAccounts.find((a) => a.id === draft.accountId)?.id ??
+        fallbackAccountId;
+      setAccountId(validAccId);
+      const secondAcc =
+        availableAccounts.find((a) => a.id !== validAccId)?.id ?? "";
+      setDestinationAccountId(secondAcc);
+      if (
+        draft.selectedCategoryId &&
+        availableCategories.some((c) => c.id === draft.selectedCategoryId)
+      ) {
+        setSelectedCategoryId(draft.selectedCategoryId);
+      }
+      if (draft.dateStr) {
+        setDateStr(draft.dateStr);
+      }
+      setNote(draft.note);
+      if (
+        draft.type !== "expense" ||
+        draft.note.trim().length > 0 ||
+        (draft.dateStr.length > 0 && draft.dateStr !== today)
+      ) {
+        setShowMore(true);
+      }
+      setDraftRestored(true);
+    },
+    [userId],
+  );
 
   useEffect(() => {
     let cancelled = false;
 
     async function loadFromCache(): Promise<boolean> {
-      const cached = await loadQuickEntryCache(userId);
+      const [cached, queuedEntries] = await Promise.all([
+        loadQuickEntryCache(userId),
+        listOfflineEntriesForUser(userId),
+      ]);
       if (cancelled || !cached || cached.accounts.length === 0) {
         return false;
       }
@@ -190,10 +266,18 @@ function QuickEntryForm({
         cached.accounts.find((a) => a.id === cached.lastUsedAccountId)?.id ??
         cached.accounts[0]?.id ??
         "";
+      setDefaultAccountId(defaultAcc);
       setAccountId(defaultAcc);
       const secondAcc =
         cached.accounts.find((a) => a.id !== defaultAcc)?.id ?? "";
       setDestinationAccountId(secondAcc);
+      applyDraftIfPresent(
+        cached.accounts,
+        cached.categories,
+        defaultAcc,
+        deviceToday,
+        new Set(queuedEntries.map((e) => e.id)),
+      );
       return true;
     }
 
@@ -222,7 +306,7 @@ function QuickEntryForm({
       }
 
       try {
-        const [meRes, accRes, catRes, txRes, rateRes, planRes] =
+        const [meRes, accRes, catRes, txRes, rateRes, planRes, queuedEntries] =
           await Promise.all([
             fetch("/api/v1/me"),
             fetch("/api/v1/accounts?view=options"),
@@ -230,6 +314,7 @@ function QuickEntryForm({
             fetch("/api/v1/transactions?limit=1"),
             fetch("/api/v1/rates"),
             fetch("/api/v1/plan"),
+            listOfflineEntriesForUser(userId),
           ]);
 
         if (cancelled) return;
@@ -287,10 +372,18 @@ function QuickEntryForm({
           accData.accounts.find((a) => a.id === txData.lastUsedAccountId)?.id ??
           accData.accounts[0]?.id ??
           "";
+        setDefaultAccountId(defaultAcc);
         setAccountId(defaultAcc);
         const secondAcc =
           accData.accounts.find((a) => a.id !== defaultAcc)?.id ?? "";
         setDestinationAccountId(secondAcc);
+        applyDraftIfPresent(
+          accData.accounts,
+          catData.categories,
+          defaultAcc,
+          planData?.todayIso ?? todayIso,
+          new Set(queuedEntries.map((e) => e.id)),
+        );
 
         // Cache last known options + safe-to-spend for offline quick entry (verified owner only).
         if (!meData || meData.user.id === userId) {
@@ -326,7 +419,60 @@ function QuickEntryForm({
     return () => {
       cancelled = true;
     };
-  }, [tCommon, tOffline, todayIso, userId, verifySessionUser]);
+  }, [applyDraftIfPresent, tCommon, tOffline, todayIso, userId, verifySessionUser]);
+
+  // Persist one unsaved expense/income draft per user in sessionStorage.
+  // Transfers are never saved to the draft.
+  useEffect(() => {
+    if (loading || !userId) return;
+    const draft = prepareDraftForSave({
+      id: entryId,
+      type,
+      amountInput,
+      accountId,
+      selectedCategoryId,
+      dateStr,
+      note,
+      todayIso: serverToday,
+    });
+    if (draft) {
+      saveQuickEntryDraft(userId, draft);
+    } else {
+      clearQuickEntryDraft(userId);
+    }
+  }, [
+    loading,
+    userId,
+    entryId,
+    type,
+    amountInput,
+    accountId,
+    selectedCategoryId,
+    dateStr,
+    serverToday,
+    note,
+  ]);
+
+  const handleClearDraft = useCallback(() => {
+    clearQuickEntryDraft(userId);
+    setEntryId(createFreshEntryId(() => crypto.randomUUID()));
+    setDraftRestored(false);
+    setType("expense");
+    setAmountInput("");
+    setSelectedCategoryId("");
+    setAccountId(defaultAccountId);
+    const secondAcc =
+      accounts.find((a) => a.id !== defaultAccountId)?.id ?? "";
+    setDestinationAccountId(secondAcc);
+    setReceivedInput("");
+    setRateInput(null);
+    setDateStr(serverToday);
+    setNote("");
+    setAmountLimitHit(false);
+    setDateTouched(false);
+    setOverspendConfirmed(false);
+    setError(null);
+  }, [userId, defaultAccountId, accounts, serverToday]);
 
   const activeAccount = useMemo(
     () => accounts.find((a) => a.id === accountId) ?? accounts[0] ?? null,
@@ -418,13 +564,17 @@ function QuickEntryForm({
     displayedRate,
   ]);
 
+  const isFutureDate = Boolean(dateStr && dateStr > serverToday);
+  const isInvalidDate = !dateStr || isFutureDate;
+
   const previewRequest = useMemo(() => {
     if (
       loading ||
       !isOnline ||
       usingOfflineCache ||
       !activeAccount ||
-      parsedAmountMinor <= 0
+      parsedAmountMinor <= 0 ||
+      isInvalidDate
     ) {
       return null;
     }
@@ -457,6 +607,7 @@ function QuickEntryForm({
     type,
     parsedAmountMinor,
     dateStr,
+    isInvalidDate,
     isCrossCurrencyTransfer,
     resolvedDestinationAmountMinor,
   ]);
@@ -597,17 +748,23 @@ function QuickEntryForm({
       setAmountInput((prev) => {
         let next = prev;
         if (key === "back") {
+          setAmountLimitHit(false);
           next = prev.slice(0, -1);
         } else if (key === ".") {
           if (maxDecimals === 0 || prev.includes(".")) return prev;
+          setAmountLimitHit(false);
           next = prev === "" ? "0." : `${prev}.`;
         } else {
           const dotIdx = prev.indexOf(".");
           if (dotIdx !== -1 && prev.length - dotIdx - 1 >= maxDecimals) {
             return prev;
           }
-          if (prev.length >= 12) return prev;
           next = prev === "0" ? key : `${prev}${key}`;
+          if (exceedsMaxAmount(next, currency)) {
+            setAmountLimitHit(true);
+            return prev;
+          }
+          setAmountLimitHit(false);
         }
 
         const nextMinor = next
@@ -726,6 +883,20 @@ function QuickEntryForm({
 
     if (!activeAccount) {
       setError(t("noAccountsError"));
+      return;
+    }
+
+    if (isFutureDate) {
+      setDateTouched(true);
+      setShowMore(true);
+      requestAnimationFrame(() => {
+        document.getElementById(dateInputId)?.focus();
+      });
+      return;
+    }
+
+    if (exceedsMaxAmount(amountInput, currency)) {
+      setAmountLimitHit(true);
       return;
     }
 
@@ -852,6 +1023,7 @@ function QuickEntryForm({
         lastError: null,
         lastStatus: null,
       });
+      clearQuickEntryDraft(userId);
       onAnnounce(tOffline("savedLocallyStatus"));
       onClose();
     };
@@ -894,6 +1066,7 @@ function QuickEntryForm({
           response.status === 409 &&
           errBody?.code === "SESSION_USER_MISMATCH"
         ) {
+          clearQuickEntryDraft(userId);
           window.location.reload();
           return;
         }
@@ -901,7 +1074,15 @@ function QuickEntryForm({
         return;
       }
 
-      onAnnounce(t("savedStatus"));
+      const resBody = (await response.json().catch(() => null)) as {
+        idempotentReplay?: boolean;
+      } | null;
+      clearQuickEntryDraft(userId);
+      onAnnounce(
+        resBody?.idempotentReplay || response.status === 200
+          ? t("alreadySavedStatus")
+          : t("savedStatus"),
+      );
       notifyDataChanged();
       void triggerReplay();
       router.refresh();
@@ -943,7 +1124,7 @@ function QuickEntryForm({
   }
 
   return (
-    <form onSubmit={handleSubmit} className="space-y-5">
+    <form onSubmit={handleSubmit} noValidate className="space-y-5">
       {/* F15: Live announcement inside the open dialog */}
       <div
         role="status"
@@ -953,6 +1134,25 @@ function QuickEntryForm({
       >
         {dialogAnnouncement}
       </div>
+
+      {/* E7: Draft restored banner with Clear button */}
+      {draftRestored ? (
+        <div
+          role="status"
+          className="flex items-center justify-between gap-3 rounded-xl border border-border bg-muted/50 px-3.5 py-2 text-xs text-muted-foreground"
+        >
+          <span>{t("draftRestored")}</span>
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            onClick={handleClearDraft}
+            className="h-7 px-2 text-xs text-foreground"
+          >
+            {t("clear")}
+          </Button>
+        </div>
+      ) : null}
 
       {/* Offline cache notice (never shows a fake preview when offline) */}
       {!isOnline || usingOfflineCache ? (
@@ -976,14 +1176,35 @@ function QuickEntryForm({
         </div>
       ) : null}
 
-      {/* Amount readout */}
+      {/* Amount readout + E6 one-tap account picker */}
       <div className="rounded-xl border border-border bg-muted/40 px-4 py-3 text-center">
         <div className="text-3xl font-semibold tracking-tight">
           <Amount minorUnits={parsedAmountMinor} currency={currency} />
         </div>
-        <p className="mt-1 text-xs text-muted-foreground">
-          {activeAccount?.name} · {dateStr}
-        </p>
+        <div className="mt-2 flex flex-wrap items-center justify-center gap-2 text-xs text-muted-foreground">
+          <select
+            id={topAccountSelectId}
+            aria-label={
+              type === "transfer" ? t("fromAccountLabel") : t("accountLabel")
+            }
+            value={accountId}
+            onChange={(e) => handleSourceAccountChange(e.target.value)}
+            className="min-h-9 max-w-[14rem] truncate rounded-lg border border-input bg-background px-2.5 py-1 text-xs font-medium text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          >
+            {accounts.map((acc) => (
+              <option key={acc.id} value={acc.id}>
+                {acc.name} ({acc.currency})
+              </option>
+            ))}
+          </select>
+          <span aria-hidden="true">·</span>
+          <span>{dateStr}</span>
+        </div>
+        {amountLimitHit ? (
+          <p role="alert" className="mt-2 text-xs text-destructive">
+            {tCommon("amountExceedsLimit")}
+          </p>
+        ) : null}
       </div>
 
       {/* Numeric keypad */}
@@ -1161,6 +1382,7 @@ function QuickEntryForm({
                 </label>
                 <AmountInput
                   id={receivedInputId}
+                  currency={destAccount.currency}
                   value={receivedInput}
                   onChange={(e) => handleReceivedChange(e.target.value)}
                   placeholder="0.00"
@@ -1228,9 +1450,23 @@ function QuickEntryForm({
               type="date"
               max={serverToday}
               value={dateStr}
-              onChange={(e) => setDateStr(e.target.value)}
+              aria-invalid={isFutureDate ? "true" : undefined}
+              aria-describedby={isFutureDate ? dateErrorId : undefined}
+              onChange={(e) => {
+                setDateStr(e.target.value);
+                setDateTouched(true);
+              }}
               className="min-h-11 text-base"
             />
+            {isFutureDate && (dateTouched || showMore) ? (
+              <p
+                id={dateErrorId}
+                role="alert"
+                className="text-xs text-destructive"
+              >
+                {t("validationFutureDate")}
+              </p>
+            ) : null}
           </div>
 
           <div className="space-y-1.5">
@@ -1268,15 +1504,15 @@ function QuickEntryForm({
         </div>
       ) : null}
 
-      {/* O8: Preview failed or incomplete notice (never blocks saving) */}
-      {previewFailed ? (
+      {/* O8 + E12: Preview failed or incomplete notice (hidden while form is invalid) */}
+      {!isInvalidDate && !amountLimitHit && previewFailed ? (
         <p
           role="status"
           className="rounded-xl border border-border bg-muted/50 px-3.5 py-2.5 text-xs text-muted-foreground"
         >
           {t("previewFailedNotice")}
         </p>
-      ) : preview && preview.incomplete ? (
+      ) : !isInvalidDate && !amountLimitHit && preview && preview.incomplete ? (
         <p
           role="status"
           className="rounded-xl border border-border bg-muted/50 px-3.5 py-2.5 text-xs text-muted-foreground"

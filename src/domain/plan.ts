@@ -462,10 +462,28 @@ export function assembleSafeToSpendInputs(params: {
 }
 
 /**
+ * Pure per-day allowance calculation (E1):
+ * Never returns a per-day figure when there are zero or fewer days left
+ * (`daysLeft === null || daysLeft <= 0`).
+ */
+export function computePerDayAllowance(
+  safeToSpendMinor: number,
+  daysLeft: number | null,
+): number | null {
+  if (daysLeft === null || daysLeft <= 0) {
+    return null;
+  }
+  return toSafeInteger(
+    divideRoundHalfAwayFromZero(BigInt(safeToSpendMinor), BigInt(daysLeft)),
+    "Per-day allowance",
+  );
+}
+
+/**
  * Core Safe-to-Spend formula (all values in home currency minor units):
  *   safeToSpend = spendableCash - potBalance - billsReserved - creditOwed - setAsides
  *   daysUntilSalary = calendar days until next salary (0 on salary day, negative if late, null if no salary)
- *   perDay = safeToSpend / max(1, daysUntilSalary) when salary is set, else null
+ *   perDay = safeToSpend / daysUntilSalary when daysUntilSalary > 0, else null
  */
 export function computeSafeToSpend(params: {
   spendableCashMinor: number;
@@ -490,16 +508,7 @@ export function computeSafeToSpend(params: {
       ? diffCalendarDays(params.todayIso, params.nextSalaryDate)
       : null;
 
-  const perDayMinor =
-    daysUntilSalary !== null
-      ? toSafeInteger(
-          divideRoundHalfAwayFromZero(
-            safeToSpend,
-            BigInt(Math.max(1, daysUntilSalary)),
-          ),
-          "Per-day allowance",
-        )
-      : null;
+  const perDayMinor = computePerDayAllowance(safeToSpendMinor, daysUntilSalary);
 
   return {
     safeToSpendMinor,
@@ -609,9 +618,10 @@ export interface LateSalaryState {
 }
 
 /**
- * When the salary item's next-due date has passed (`nextSalaryDate < todayIso`),
- * reports the late flag, how many days late, and bridge days =
- * `floor(safeToSpend / usualDailySpend)` (clamped at 0 when safeToSpend <= 0).
+ * When the salary item's next-due date is today or has passed
+ * (`nextSalaryDate <= todayIso`), computes bridge days =
+ * `floor(safeToSpend / usualDailySpend)` (clamped at 0 when safeToSpend <= 0)
+ * when a usual daily spend exists. `isLate` is true when strictly past due.
  */
 export function computeLateSalaryState(params: {
   nextSalaryDate: string | null;
@@ -619,11 +629,12 @@ export function computeLateSalaryState(params: {
   safeToSpendMinor: number;
   usualDailySpendMinor: number | null;
 }): LateSalaryState {
-  if (!params.nextSalaryDate || params.nextSalaryDate >= params.todayIso) {
+  if (!params.nextSalaryDate || params.nextSalaryDate > params.todayIso) {
     return { isLate: false, daysLate: 0, bridgeDays: null };
   }
 
   const daysLate = diffCalendarDays(params.nextSalaryDate, params.todayIso);
+  const isLate = daysLate > 0;
 
   let bridgeDays: number | null = null;
   if (
@@ -640,7 +651,7 @@ export function computeLateSalaryState(params: {
     }
   }
 
-  return { isLate: true, daysLate, bridgeDays };
+  return { isLate, daysLate, bridgeDays };
 }
 
 export interface PaydayComputation {
@@ -689,6 +700,129 @@ export function computePaydaySweepAndFloor(params: {
   );
 
   return { sweepMinor, floorMinor, newPotBalanceMinor };
+}
+
+/**
+ * Computes "Spendable before this salary" for the payday receipt (E3):
+ *   spendableBefore = preSpendableCash - prePotBalance - sweepMinor
+ * So that on the receipt:
+ *   spendableBefore + salary - bills - credit - setAsides - saving === safeToSpendAfter
+ */
+export function computePaydaySpendableBeforeMinor(params: {
+  preSpendableCashMinor: number;
+  prePotBalanceMinor: number;
+  sweepMinor: number;
+}): number {
+  return toSafeInteger(
+    BigInt(params.preSpendableCashMinor) -
+      BigInt(params.prePotBalanceMinor) -
+      BigInt(params.sweepMinor),
+    "Spendable before salary",
+  );
+}
+
+/**
+ * Computes the salary's contribution in home currency as the exact change in
+ * converted spendable cash (post − pre), so FX rounding cannot make the receipt
+ * lines differ from the total by a minor unit.
+ */
+export function computePaydaySalaryContributionMinor(params: {
+  preSpendableCashMinor: number;
+  postSpendableCashMinor: number;
+}): number {
+  return toSafeInteger(
+    BigInt(params.postSpendableCashMinor) -
+      BigInt(params.preSpendableCashMinor),
+    "Payday salary contribution",
+  );
+}
+
+/**
+ * Computes the payday receipt final safe-to-spend total from its displayed lines.
+ */
+export function computePaydayReceiptSafeToSpend(params: {
+  spendableBeforeMinor: number;
+  salaryAmountHomeMinor: number;
+  billsReservedMinor: number;
+  creditOwedMinor: number;
+  setAsidesMinor: number;
+  savingMinor: number;
+}): number {
+  return toSafeInteger(
+    BigInt(params.spendableBeforeMinor) +
+      BigInt(params.salaryAmountHomeMinor) -
+      BigInt(params.billsReservedMinor) -
+      BigInt(params.creditOwedMinor) -
+      BigInt(params.setAsidesMinor) -
+      BigInt(params.savingMinor),
+    "Payday receipt safe to spend",
+  );
+}
+
+export interface PaydayReceiptSnapshotInput {
+  spendableBeforeMinor: number | null;
+  salaryAmountHomeMinor: number;
+  salaryOriginalAmountMinor?: number | null;
+  salaryOriginalCurrency?: string | null;
+  billsReservedMinor: number;
+  creditOwedMinor: number;
+  setAsidesMinor: number;
+  savingMinor: number;
+  sweptMinor: number;
+  safeToSpendAfterMinor: number;
+  safeToSpendAfterIncomplete: boolean;
+}
+
+export interface PaydayReceipt {
+  spendableBeforeMinor: number | null;
+  salaryAmountHomeMinor: number;
+  salaryOriginalAmountMinor: number | null;
+  salaryOriginalCurrency: string | null;
+  billsReservedMinor: number;
+  creditOwedMinor: number;
+  setAsidesMinor: number;
+  savingMinor: number;
+  sweptMinor: number;
+  safeToSpendAfterMinor: number;
+  safeToSpendAfterIncomplete: boolean;
+}
+
+/**
+ * Builds the payday receipt lines solely from a stored snapshot:
+ * - Never mixes in live salary edits.
+ * - For legacy snapshots stored before `spendableBeforeMinor` existed:
+ *   derives `spendableBeforeMinor` from the stored totals when the snapshot is
+ *   complete, and omits it (`null`) when incomplete.
+ */
+export function buildPaydayReceipt(
+  snapshot: PaydayReceiptSnapshotInput,
+): PaydayReceipt {
+  let spendableBeforeMinor = snapshot.spendableBeforeMinor;
+  if (spendableBeforeMinor === null && !snapshot.safeToSpendAfterIncomplete) {
+    spendableBeforeMinor = toSafeInteger(
+      BigInt(snapshot.safeToSpendAfterMinor) -
+        BigInt(snapshot.salaryAmountHomeMinor) +
+        BigInt(snapshot.billsReservedMinor) +
+        BigInt(snapshot.creditOwedMinor) +
+        BigInt(snapshot.setAsidesMinor) +
+        BigInt(snapshot.savingMinor),
+      "Derived spendable before salary",
+    );
+  }
+
+  return {
+    spendableBeforeMinor,
+    salaryAmountHomeMinor: snapshot.salaryAmountHomeMinor,
+    salaryOriginalAmountMinor: snapshot.salaryOriginalAmountMinor ?? null,
+    salaryOriginalCurrency: snapshot.salaryOriginalCurrency ?? null,
+    billsReservedMinor: snapshot.billsReservedMinor,
+    creditOwedMinor: snapshot.creditOwedMinor,
+    setAsidesMinor: snapshot.setAsidesMinor,
+    savingMinor: snapshot.savingMinor,
+    sweptMinor: snapshot.sweptMinor,
+    safeToSpendAfterMinor: snapshot.safeToSpendAfterMinor,
+    safeToSpendAfterIncomplete: snapshot.safeToSpendAfterIncomplete,
+  };
 }
 
 export type PotEntryKind = "floor" | "sweep" | "manual" | "withdraw" | "invest";
@@ -865,14 +999,20 @@ export type AffordVerdict = "safe" | "tight" | "short";
 
 export interface AffordCheckResult {
   verdict: AffordVerdict;
+  safeToSpendMinor: number;
+  purchaseMinor: number;
+  daysLeft: number;
+  dailySpendUsedMinor: number;
+  usedDailyAllowanceFallback: boolean;
+  usualSpendingUntilSalaryMinor: number;
   projectedLowestMinor: number;
   afterPurchaseMinor: number;
-  dailySpendUsedMinor: number;
 }
 
 /**
  * Afford check per spec:
- *   projectedLowest = safeToSpend - amount - dailySpend * daysLeft
+ *   usualSpendingUntilSalary = dailySpend * daysLeft
+ *   projectedLowest = safeToSpend - amount - usualSpendingUntilSalary
  *   safe if projectedLowest >= 0; tight if safeToSpend - amount >= 0; else short.
  * `daysLeft` is clamped at >= 0 so on salary day (daysLeft = 0) the horizon is 0 days.
  * When `usualDailySpendMinor` is unknown (null), uses `max(0, perDayMinor ?? 0)`.
@@ -890,10 +1030,11 @@ export function computeAffordCheck(params: {
       ? Math.max(0, params.usualDailySpendMinor)
       : Math.max(0, params.perDayMinor ?? 0);
 
+  const usualSpendingUntilSalary =
+    BigInt(dailySpendUsedMinor) * BigInt(days);
   const afterPurchase =
     BigInt(params.safeToSpendMinor) - BigInt(params.amountMinor);
-  const projectedLowest =
-    afterPurchase - BigInt(dailySpendUsedMinor) * BigInt(days);
+  const projectedLowest = afterPurchase - usualSpendingUntilSalary;
 
   let verdict: AffordVerdict;
   if (projectedLowest >= BigInt(0)) {
@@ -906,9 +1047,17 @@ export function computeAffordCheck(params: {
 
   return {
     verdict,
+    safeToSpendMinor: params.safeToSpendMinor,
+    purchaseMinor: params.amountMinor,
+    daysLeft: days,
+    dailySpendUsedMinor,
+    usedDailyAllowanceFallback: params.usualDailySpendMinor === null,
+    usualSpendingUntilSalaryMinor: toSafeInteger(
+      usualSpendingUntilSalary,
+      "Usual spending until salary",
+    ),
     projectedLowestMinor: toSafeInteger(projectedLowest, "Projected lowest"),
     afterPurchaseMinor: toSafeInteger(afterPurchase, "After purchase"),
-    dailySpendUsedMinor,
   };
 }
 

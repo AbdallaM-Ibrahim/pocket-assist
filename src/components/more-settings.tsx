@@ -21,6 +21,7 @@ import {
   finalizeDeviceAfterSignOut,
   restoreDeviceAfterFailedSignOut,
 } from "@/lib/push-client";
+import { clearQuickEntryDraft } from "@/lib/quick-entry-draft";
 
 const emptySubscribe = () => () => {};
 
@@ -70,6 +71,7 @@ export function MoreSettings({
       }
       // S7 & S4: Local browser unsubscribe and closing notifications happen only after sign-out succeeds.
       await finalizeDeviceAfterSignOut(deviceSnapshot);
+      clearQuickEntryDraft();
       broadcastSessionEvent({ type: "sign_out", userId: null });
       // O4: Clear local cache and queue only after sign-out succeeds; surface cleanup failures.
       try {

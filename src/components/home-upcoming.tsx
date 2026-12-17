@@ -5,7 +5,10 @@ import { useTranslations } from "next-intl";
 import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { Amount } from "@/components/amount";
 import { PaydayPlanSheet } from "@/components/payday-plan-sheet";
-import { RecurringConfirmSheet } from "@/components/recurring-confirm-sheet";
+import {
+  RecurringConfirmSheet,
+  RecurringSkipDialog,
+} from "@/components/recurring-confirm-sheet";
 import { Button } from "@/components/ui/button";
 import {
   Card,
@@ -29,6 +32,7 @@ interface HomeUpcomingProps {
   homeCurrency: string;
   todayIso: string;
   offlineDisabled?: boolean;
+  confirmTrigger?: { id: string; seq: number } | null;
 }
 
 export function HomeUpcoming({
@@ -38,17 +42,28 @@ export function HomeUpcoming({
   homeCurrency,
   todayIso,
   offlineDisabled = false,
+  confirmTrigger = null,
 }: HomeUpcomingProps) {
   const tHome = useTranslations("home");
   const tPlan = useTranslations("plan");
   const offlineNoteId = useId();
 
-  const [items, setItems] = useState<ApiUpcomingItem[]>(
-    initialItems.slice(0, 3),
-  );
+  const [allItems, setAllItems] = useState<ApiUpcomingItem[]>(initialItems);
+  const items = allItems.slice(0, 3);
   const [confirming, setConfirming] = useState<ApiUpcomingItem | null>(null);
+  const [skippingItem, setSkippingItem] = useState<ApiUpcomingItem | null>(
+    null,
+  );
   const [paydayPlan, setPaydayPlan] = useState<ApiPaydayPlan | null>(null);
+  const [dismissedTriggerSeq, setDismissedTriggerSeq] = useState<number>(0);
   const abortRef = useRef<AbortController | null>(null);
+
+  // E1: Derive externally triggered salary confirm item without setState in an effect.
+  const triggeredConfirming =
+    confirmTrigger && confirmTrigger.seq !== dismissedTriggerSeq
+      ? (allItems.find((i) => i.recurringItemId === confirmTrigger.id) ?? null)
+      : null;
+  const activeConfirming = confirming ?? triggeredConfirming;
 
   // F17: AbortController cancellation so an older response cannot restore a just-paid row.
   const reload = useCallback(async () => {
@@ -62,7 +77,7 @@ export function HomeUpcoming({
       if (!res.ok || controller.signal.aborted) return;
       const data = (await res.json()) as { items: ApiUpcomingItem[] };
       if (controller.signal.aborted) return;
-      setItems(data.items.slice(0, 3));
+      setAllItems(data.items);
     } catch (err) {
       if (err instanceof DOMException && err.name === "AbortError") return;
     }
@@ -124,29 +139,29 @@ export function HomeUpcoming({
                 return (
                   <li
                     key={item.id}
-                    className="flex items-center justify-between gap-4 px-6 py-3.5"
+                    className="flex flex-col gap-2.5 px-6 py-3.5 sm:flex-row sm:items-center sm:justify-between sm:gap-4"
                   >
-                    <div className="min-w-0">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <p className="truncate text-sm font-medium text-foreground">
-                          {item.title}
+                    <div className="flex min-w-0 flex-1 items-start justify-between gap-3">
+                      <div className="min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <p className="min-w-0 max-w-full break-words [overflow-wrap:anywhere] text-sm font-medium text-foreground">
+                            {item.title}
+                          </p>
+                          {item.overdue ? (
+                            <span className="shrink-0 rounded bg-destructive/15 px-1.5 py-0.5 text-[11px] font-medium text-destructive">
+                              {tPlan("overdueBadge")}
+                            </span>
+                          ) : null}
+                        </div>
+                        <p className="text-xs text-muted-foreground">
+                          {reminderLabel
+                            ? `${reminderLabel} · ${item.date}`
+                            : item.date}
                         </p>
-                        {item.overdue ? (
-                          <span className="rounded bg-destructive/15 px-1.5 py-0.5 text-[11px] font-medium text-destructive">
-                            {tPlan("overdueBadge")}
-                          </span>
-                        ) : null}
                       </div>
-                      <p className="text-xs text-muted-foreground">
-                        {reminderLabel
-                          ? `${reminderLabel} · ${item.date}`
-                          : item.date}
-                      </p>
-                    </div>
 
-                    <div className="flex shrink-0 items-center gap-3">
                       {item.amountMinor !== null && item.currency ? (
-                        <div className="text-end">
+                        <div className="shrink-0 text-end">
                           <div className="text-sm font-semibold">
                             {item.isVariable
                               ? tPlan("variableEstimatePrefix")
@@ -167,8 +182,10 @@ export function HomeUpcoming({
                           ) : null}
                         </div>
                       ) : null}
+                    </div>
 
-                      {isRecurring ? (
+                    {isRecurring ? (
+                      <div className="flex shrink-0 items-center justify-end gap-1.5">
                         <Button
                           type="button"
                           size="sm"
@@ -194,8 +211,27 @@ export function HomeUpcoming({
                             ? tPlan("receivedButton")
                             : tPlan("paidButton")}
                         </Button>
-                      ) : null}
-                    </div>
+                        {!item.startsPeriod ? (
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="ghost"
+                            disabled={offlineDisabled}
+                            aria-describedby={
+                              offlineDisabled ? offlineNoteId : undefined
+                            }
+                            aria-label={tPlan("skipActionFor", {
+                              title: item.title,
+                              date: item.date,
+                            })}
+                            onClick={() => setSkippingItem(item)}
+                            className="text-xs text-muted-foreground"
+                          >
+                            {tPlan("skipThisTimeButton")}
+                          </Button>
+                        ) : null}
+                      </div>
+                    ) : null}
                   </li>
                 );
               })}
@@ -205,13 +241,23 @@ export function HomeUpcoming({
       </Card>
 
       <RecurringConfirmSheet
-        item={confirming}
+        item={activeConfirming}
         accounts={accounts}
         rates={rates}
         homeCurrency={homeCurrency}
         todayIso={todayIso}
-        onClose={() => setConfirming(null)}
+        onClose={() => {
+          setConfirming(null);
+          if (confirmTrigger) {
+            setDismissedTriggerSeq(confirmTrigger.seq);
+          }
+        }}
         onPaydayPlan={(plan) => setPaydayPlan(plan)}
+      />
+
+      <RecurringSkipDialog
+        item={skippingItem}
+        onClose={() => setSkippingItem(null)}
       />
 
       <PaydayPlanSheet

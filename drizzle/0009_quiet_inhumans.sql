@@ -1,0 +1,1 @@
+ALTER TABLE "periods" ADD COLUMN "spendable_before_minor" bigint;

@@ -11,18 +11,19 @@ it shows anything as spendable, and it never asks you to backfill missed days.
 ## What it does
 
 - **Safe to spend** — one number on the home screen: spendable cash minus your savings pot, bills
-  due before the next salary, what you owe on cards and subscription set-asides. Also shown per day.
+  due before the next salary, credit owed, and money reserved for renewals before salary. Also shown
+  per day while days remain until salary.
 - **Two-tap entry** — amount, category, done. Everything else is optional.
 - **Catch-up instead of backfilling** — after a few quiet days, type what your accounts show now.
   The gap is recorded as *Untracked* and you move on.
-- **Payday plan** — when salary lands, last period's leftover is swept into the savings pot, your
-  minimum saving is set aside, and the rest becomes the new safe-to-spend.
+- **Payday plan** — when salary lands, anything left over from last month is moved to savings, your
+  minimum monthly saving is set aside, and the rest becomes the new safe-to-spend.
 - **Accounts in several currencies** — cash pockets, debit, prepaid wallets, credit cards with a
   monthly statement, and pay-later balances where each purchase has its own due date. Daily
   exchange rates, with your own rate per account when the bank's differs.
 - **Bills, subscriptions and expected income** — nothing is recorded automatically; due items show
-  up in *Coming up* and one tap confirms them. Yearly subscriptions show their monthly cost and
-  build a set-aside so renewals don't surprise you.
+  up in *Coming up* and one tap confirms or skips them. Yearly subscriptions show their monthly
+  equivalent and save toward the next renewal so renewals don't surprise you.
 - **Salary in another currency** — keep the base amount in, say, USD and record what actually
   arrived in your local account each month.
 - **One savings goal** with a projected finish date, and a "can I afford it?" check before big
@@ -81,8 +82,13 @@ Pocket Assist supports optional Web Push notifications:
 - **…catch up after a break?** *More → Catch up*, enter current balances. Optionally name the big
   spends you remember.
 - **…pay a bill?** Tap **Paid** next to it on Home or Plan, adjust the amount if it differs.
+- **…skip a bill this time?** Tap **Skip this time** next to the due item on Home or Plan and confirm
+  to move it to the next due date without recording a transaction.
 - **…record my salary?** Tap **Received** on the salary item. If it is paid in another currency,
   edit the received amount to what really landed.
+- **…handle a late salary?** Leave it unconfirmed until it arrives. Your current period continues and
+  Home shows your safe-to-spend total, when salary was expected (with a **Received** button), and
+  how many days your balance covers once you have spending history.
 - **…use another currency?** *More → Currencies*, switch it on, then create an account in it.
 - **…check a big purchase?** *Plan → Can I afford it?*
 

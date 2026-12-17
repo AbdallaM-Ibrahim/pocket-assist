@@ -130,7 +130,12 @@ export function WeeklyRecapCard({
                 currency={homeCurrency}
               />
             </p>
-            {!recap.incomplete ? (
+            {recap.previousWeekComparison === "unavailable" ? (
+              <p className="mt-0.5 text-xs text-muted-foreground">
+                {t("recapComparisonUnavailable")}
+              </p>
+            ) : !recap.incomplete &&
+            recap.previousWeekComparison === "comparable" ? (
               <p className="mt-0.5 text-xs text-muted-foreground">
                 {t.rich("recapVsLastWeek", {
                   amount: () => (
@@ -140,6 +145,11 @@ export function WeeklyRecapCard({
                     />
                   ),
                 })}
+              </p>
+            ) : !recap.incomplete &&
+              recap.previousWeekComparison === "no_same_days_spend" ? (
+              <p className="mt-0.5 text-xs text-muted-foreground">
+                {t("recapNoSpendingSameDays")}
               </p>
             ) : null}
           </div>

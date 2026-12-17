@@ -337,6 +337,9 @@ export const period = pgTable(
       .references(() => user.id, { onDelete: "cascade" }),
     startDate: date("start_date", { mode: "string" }).notNull(),
     salaryTransactionId: uuid("salary_transaction_id"),
+    spendableBeforeMinor: bigint("spendable_before_minor", {
+      mode: "number",
+    }),
     salaryAmountHomeMinor: bigint("salary_amount_home_minor", {
       mode: "number",
     })

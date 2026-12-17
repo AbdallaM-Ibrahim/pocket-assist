@@ -46,6 +46,7 @@ import {
   period,
   potEntry,
   transaction,
+  user,
 } from "./db/schema";
 import { getRatesToHome } from "./rates";
 import { getOrCreateUserSettings } from "./users";
@@ -104,6 +105,7 @@ export async function getInsightsData(userId: string): Promise<InsightsData> {
   return db.transaction(
     async (tx) => {
       const [
+        userRows,
         accountsResult,
         txRows,
         catchUpRows,
@@ -112,6 +114,11 @@ export async function getInsightsData(userId: string): Promise<InsightsData> {
         potRows,
         goalRows,
       ] = await Promise.all([
+        tx
+          .select({ createdAt: user.createdAt })
+          .from(user)
+          .where(eq(user.id, userId))
+          .limit(1),
         listAccountsWithBalances(userId, homeCurrency, {
           includeArchived: true,
           timeZone: settings.timezone,
@@ -326,6 +333,10 @@ export async function getInsightsData(userId: string): Promise<InsightsData> {
 
       const streak = computeStreak({ activityDates, todayIso });
 
+      const accountCreatedOn = userRows[0]
+        ? toLocalIsoDateInTimeZone(userRows[0].createdAt, settings.timezone)
+        : null;
+
       const weeklyRecap = computeWeeklyRecap({
         transactions: domainTxs,
         potEntries: domainPotEntries,
@@ -337,6 +348,7 @@ export async function getInsightsData(userId: string): Promise<InsightsData> {
         untrackedCategoryId: untrackedCategory?.id ?? null,
         homeCurrency,
         hasActivityThisWeek: streak.hasActivityThisWeek,
+        accountCreatedOn,
       });
 
       const pendingGoalMilestone = goalProjection
@@ -398,6 +410,7 @@ export async function getHomeRetentionData(
   return db.transaction(
     async (tx) => {
       const [
+        userRows,
         accountRows,
         recapTxRows,
         txActivityDateRows,
@@ -408,11 +421,17 @@ export async function getHomeRetentionData(
         goalRows,
       ] = await Promise.all([
         tx
+          .select({ createdAt: user.createdAt })
+          .from(user)
+          .where(eq(user.id, userId))
+          .limit(1),
+        tx
           .select({
             id: financialAccount.id,
             type: financialAccount.type,
             currency: financialAccount.currency,
             customRateToHome: financialAccount.customRateToHome,
+            createdAt: financialAccount.createdAt,
           })
           .from(financialAccount)
           .where(eq(financialAccount.userId, userId)),
@@ -596,6 +615,10 @@ export async function getHomeRetentionData(
         hasCheckInToday: effectiveCheckInToday,
       });
 
+      const accountCreatedOn = userRows[0]
+        ? toLocalIsoDateInTimeZone(userRows[0].createdAt, settings.timezone)
+        : null;
+
       const weeklyRecap = computeWeeklyRecap({
         transactions: domainRecapTxs,
         potEntries: domainPotEntries,
@@ -607,6 +630,7 @@ export async function getHomeRetentionData(
         untrackedCategoryId: untrackedCategory?.id ?? null,
         homeCurrency,
         hasActivityThisWeek: streak.hasActivityThisWeek,
+        accountCreatedOn,
       });
 
       const pendingGoalMilestone = goalProjection

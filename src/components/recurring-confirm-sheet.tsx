@@ -187,6 +187,8 @@ function ConfirmSheetForm({
         } | null;
         if (data?.code === "ITEM_INACTIVE") {
           setError(t("itemInactiveError"));
+        } else if (data?.code === "SALARY_CANNOT_BE_SKIPPED") {
+          setError(t("salaryCannotBeSkippedError"));
         } else if (data?.code === "PERIOD_START_BEFORE_CURRENT") {
           setError(t("periodStartBeforeCurrentError"));
         } else {
@@ -240,6 +242,8 @@ function ConfirmSheetForm({
         } | null;
         if (data?.code === "ITEM_INACTIVE") {
           setError(t("itemInactiveError"));
+        } else if (data?.code === "SALARY_CANNOT_BE_SKIPPED") {
+          setError(t("salaryCannotBeSkippedError"));
         } else if (data?.code === "PERIOD_START_BEFORE_CURRENT") {
           setError(t("periodStartBeforeCurrentError"));
         } else {
@@ -310,6 +314,7 @@ function ConfirmSheetForm({
           </label>
           <AmountInput
             id={`${idPrefix}-amount`}
+            currency={itemCurrency}
             required
             value={paired.baseInput}
             onChange={(e) => paired.setBaseValue(e.target.value)}
@@ -328,6 +333,7 @@ function ConfirmSheetForm({
               </label>
               <AmountInput
                 id={`${idPrefix}-base-amt`}
+                currency={itemCurrency}
                 required
                 value={paired.baseInput}
                 onChange={(e) => paired.setBaseValue(e.target.value)}
@@ -346,6 +352,7 @@ function ConfirmSheetForm({
               </label>
               <AmountInput
                 id={`${idPrefix}-acc-amt`}
+                currency={selectedAccount?.currency ?? homeCurrency}
                 required
                 value={paired.counterInput}
                 onChange={(e) => paired.setCounterValue(e.target.value)}
@@ -428,18 +435,22 @@ function ConfirmSheetForm({
       ) : null}
 
       <div className="flex items-center justify-between gap-2 pt-2">
-        <Button
-          type="button"
-          variant="ghost"
-          disabled={submitting || skipping}
-          aria-label={t("skipActionFor", {
-            title: item.title,
-            date: item.date,
-          })}
-          onClick={() => void handleSkip()}
-        >
-          {skipping ? t("skipping") : t("skipButton")}
-        </Button>
+        {!item.startsPeriod ? (
+          <Button
+            type="button"
+            variant="ghost"
+            disabled={submitting || skipping}
+            aria-label={t("skipActionFor", {
+              title: item.title,
+              date: item.date,
+            })}
+            onClick={() => void handleSkip()}
+          >
+            {skipping ? t("skipping") : t("skipButton")}
+          </Button>
+        ) : (
+          <span />
+        )}
 
         <div className="flex gap-2">
           <Button type="button" variant="outline" onClick={onClose}>
@@ -455,5 +466,113 @@ function ConfirmSheetForm({
         </div>
       </div>
     </form>
+  );
+}
+
+interface RecurringSkipDialogProps {
+  item: ApiUpcomingItem | null;
+  onClose: () => void;
+  onCompleted?: () => void;
+}
+
+export function RecurringSkipDialog({
+  item,
+  onClose,
+  onCompleted,
+}: RecurringSkipDialogProps) {
+  const router = useRouter();
+  const t = useTranslations("plan");
+  const tCommon = useTranslations("common");
+  const [skipping, setSkipping] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  async function handleConfirmSkip() {
+    if (!item?.recurringItemId) return;
+    setError(null);
+    setSkipping(true);
+    try {
+      const res = await fetch(
+        `/api/v1/recurring/${item.recurringItemId}/skip`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ occurrenceDate: item.date }),
+        },
+      );
+      if (res.status === 409) {
+        const data = (await res.json().catch(() => null)) as {
+          code?: string;
+        } | null;
+        if (data?.code === "ITEM_INACTIVE") {
+          setError(t("itemInactiveError"));
+        } else if (data?.code === "SALARY_CANNOT_BE_SKIPPED") {
+          setError(t("salaryCannotBeSkippedError"));
+        } else if (data?.code === "PERIOD_START_BEFORE_CURRENT") {
+          setError(t("periodStartBeforeCurrentError"));
+        } else {
+          setError(t("staleOccurrenceError"));
+        }
+        notifyDataChanged();
+        onCompleted?.();
+        router.refresh();
+        return;
+      }
+      if (!res.ok) {
+        setError(tCommon("errorGeneric"));
+        return;
+      }
+      notifyDataChanged();
+      onCompleted?.();
+      router.refresh();
+      onClose();
+    } catch {
+      setError(tCommon("errorGeneric"));
+    } finally {
+      setSkipping(false);
+    }
+  }
+
+  return (
+    <ModalDialog
+      open={item !== null}
+      onClose={() => {
+        setError(null);
+        onClose();
+      }}
+      title={t("skipDialogTitle")}
+    >
+      {item ? (
+        <div className="space-y-4">
+          <p className="text-sm text-muted-foreground">
+            {t("skipDialogBody", { title: item.title, date: item.date })}
+          </p>
+          {error ? (
+            <p role="alert" className="text-sm text-destructive">
+              {error}
+            </p>
+          ) : null}
+          <div className="flex justify-end gap-2 pt-2">
+            <Button
+              type="button"
+              variant="outline"
+              disabled={skipping}
+              onClick={() => {
+                setError(null);
+                onClose();
+              }}
+            >
+              {tCommon("cancel")}
+            </Button>
+            <Button
+              type="button"
+              disabled={skipping}
+              onClick={() => void handleConfirmSkip()}
+            >
+              {skipping ? t("skipping") : t("skipThisTimeButton")}
+            </Button>
+          </div>
+        </div>
+      ) : null}
+    </ModalDialog>
   );
 }

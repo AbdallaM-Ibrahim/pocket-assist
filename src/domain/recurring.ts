@@ -444,6 +444,17 @@ export type UpcomingItemKind =
   | "credit_purchase"
   | "certificate_expiry";
 
+/**
+ * A salary-flagged expected income starts a period and cannot be skipped.
+ * Other expected income items, bills, and subscriptions can be skipped.
+ */
+export function canSkipRecurringItem(item: {
+  kind: RecurringKind;
+  startsPeriod: boolean;
+}): boolean {
+  return !(item.kind === "income" && item.startsPeriod);
+}
+
 export interface UpcomingItem {
   id: string;
   kind: UpcomingItemKind;
@@ -458,6 +469,7 @@ export interface UpcomingItem {
   defaultAccountId: string | null;
   categoryId: string | null;
   isVariable: boolean;
+  startsPeriod: boolean;
 }
 
 export interface UpcomingRecurringSource {
@@ -471,6 +483,7 @@ export interface UpcomingRecurringSource {
   defaultAccountId: string | null;
   categoryId: string | null;
   isVariable: boolean;
+  startsPeriod?: boolean;
   active: boolean;
 }
 
@@ -533,6 +546,7 @@ export function buildUpcomingItems(params: {
       defaultAccountId: r.defaultAccountId,
       categoryId: r.categoryId,
       isVariable: r.isVariable,
+      startsPeriod: Boolean(r.startsPeriod),
     });
   }
 
@@ -553,6 +567,7 @@ export function buildUpcomingItems(params: {
       defaultAccountId: null,
       categoryId: null,
       isVariable: false,
+      startsPeriod: false,
     });
   }
 
@@ -573,6 +588,7 @@ export function buildUpcomingItems(params: {
       defaultAccountId: null,
       categoryId: null,
       isVariable: false,
+      startsPeriod: false,
     });
   }
 
@@ -592,6 +608,7 @@ export function buildUpcomingItems(params: {
       defaultAccountId: null,
       categoryId: null,
       isVariable: false,
+      startsPeriod: false,
     });
   }
 

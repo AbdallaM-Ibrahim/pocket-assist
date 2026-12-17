@@ -14,7 +14,7 @@ import {
   Plus,
 } from "lucide-react";
 import Link from "next/link";
-import { usePathname, useRouter, useSearchParams } from "next/navigation";
+import { usePathname, useSearchParams } from "next/navigation";
 import { useTranslations } from "next-intl";
 import {
   Suspense,
@@ -41,19 +41,22 @@ const NAV_ITEMS = [
 
 function QuickEntryDeepLink({ onOpen }: { onOpen: () => void }) {
   const pathname = usePathname();
-  const router = useRouter();
   const searchParams = useSearchParams();
 
   useEffect(() => {
     if (searchParams.get("quickEntry") !== "1") return;
-    onOpen();
     const nextParams = new URLSearchParams(searchParams.toString());
     nextParams.delete("quickEntry");
     const nextQuery = nextParams.toString();
-    router.replace(nextQuery ? `${pathname}?${nextQuery}` : pathname, {
-      scroll: false,
-    });
-  }, [searchParams, pathname, router, onOpen]);
+    const cleanUrl = nextQuery ? `${pathname}?${nextQuery}` : pathname;
+    const currentState =
+      window.history.state && typeof window.history.state === "object"
+        ? { ...window.history.state }
+        : {};
+    delete currentState.quickEntrySheet;
+    window.history.replaceState(currentState, "", cleanUrl);
+    onOpen();
+  }, [searchParams, pathname, onOpen]);
 
   return null;
 }
@@ -75,9 +78,51 @@ export function AppShell({
   const [quickEntryOpen, setQuickEntryOpen] = useState(false);
   const [liveAnnouncement, setLiveAnnouncement] = useState("");
   const clearTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const quickEntryOpenRef = useRef(false);
+
+  // On mount, clear any stale sheet marker left behind by a reload while open.
+  useEffect(() => {
+    if (window.history.state?.quickEntrySheet) {
+      const nextState = { ...window.history.state };
+      delete nextState.quickEntrySheet;
+      window.history.replaceState(nextState, "");
+    }
+  }, []);
 
   const openQuickEntry = useCallback(() => {
+    if (quickEntryOpenRef.current) return;
+    quickEntryOpenRef.current = true;
     setQuickEntryOpen(true);
+    if (!window.history.state?.quickEntrySheet) {
+      window.history.pushState(
+        { ...(window.history.state ?? {}), quickEntrySheet: true },
+        "",
+      );
+    }
+  }, []);
+
+  const closeQuickEntry = useCallback(() => {
+    if (!quickEntryOpenRef.current) return;
+    quickEntryOpenRef.current = false;
+    setQuickEntryOpen(false);
+    if (window.history.state?.quickEntrySheet) {
+      window.history.back();
+    }
+  }, []);
+
+  // Browser Back while Quick Entry sheet is open closes the sheet and stays on the same page.
+  useEffect(() => {
+    const handlePopState = () => {
+      if (quickEntryOpenRef.current && !window.history.state?.quickEntrySheet) {
+        quickEntryOpenRef.current = false;
+        setQuickEntryOpen(false);
+      }
+    };
+
+    window.addEventListener("popstate", handlePopState);
+    return () => {
+      window.removeEventListener("popstate", handlePopState);
+    };
   }, []);
 
   // C7: Silently register a rotated browser push subscription if permission is granted.
@@ -117,7 +162,7 @@ export function AppShell({
           <Button
             type="button"
             className="min-h-11 w-full justify-center gap-2"
-            onClick={() => setQuickEntryOpen(true)}
+            onClick={openQuickEntry}
           >
             <Plus className="size-4" aria-hidden="true" />
             <span>{tNav("quickAdd")}</span>
@@ -221,7 +266,7 @@ export function AppShell({
           </div>
         </header>
 
-        <main className="mx-auto w-full max-w-3xl flex-1 px-4 pt-8 pb-32 md:px-8 md:py-10">
+        <main className="mx-auto w-full max-w-3xl flex-1 px-4 pt-8 pb-[calc(10rem+env(safe-area-inset-bottom,0px))] md:px-8 md:py-10">
           {children}
         </main>
       </div>
@@ -231,8 +276,8 @@ export function AppShell({
         type="button"
         size="icon"
         aria-label={tNav("quickAdd")}
-        onClick={() => setQuickEntryOpen(true)}
-        className="fixed end-4 bottom-20 z-30 size-14 rounded-full shadow-lg md:hidden"
+        onClick={openQuickEntry}
+        className="fixed end-4 bottom-[calc(5rem+env(safe-area-inset-bottom,0px))] z-30 size-14 rounded-full shadow-lg md:hidden"
       >
         <Plus className="size-6" aria-hidden="true" />
       </Button>
@@ -240,7 +285,7 @@ export function AppShell({
       {/* Bottom navigation on narrow screens */}
       <nav
         aria-label={tNav("primaryLabel")}
-        className="fixed inset-x-0 bottom-0 z-30 border-t border-border bg-background/95 backdrop-blur md:hidden"
+        className="fixed inset-x-0 bottom-0 z-30 border-t border-border bg-background/95 pb-[env(safe-area-inset-bottom,0px)] backdrop-blur md:hidden"
       >
         <ul className="grid grid-cols-5">
           {NAV_ITEMS.map(({ href, key, icon: Icon }) => {
@@ -273,18 +318,25 @@ export function AppShell({
       <QuickEntrySheet
         open={quickEntryOpen}
         todayIso={todayIso}
-        onClose={() => setQuickEntryOpen(false)}
+        onClose={closeQuickEntry}
         onAnnounce={announcePolite}
       />
 
-      {/* Persistent polite live region that outlives closing sheets (C12) */}
+      {/* Persistent polite live region & subtle status toast that outlives closing sheets */}
       <div
         role="status"
         aria-live="polite"
         aria-atomic="true"
-        className="sr-only"
+        className={cn(
+          "pointer-events-none fixed inset-x-4 bottom-[calc(5.25rem+env(safe-area-inset-bottom,0px))] z-40 flex justify-center md:inset-x-auto md:end-6 md:bottom-6",
+          !liveAnnouncement && "sr-only",
+        )}
       >
-        {liveAnnouncement}
+        {liveAnnouncement ? (
+          <span className="rounded-full border border-border bg-card px-4 py-2 text-xs font-medium text-foreground shadow-md">
+            {liveAnnouncement}
+          </span>
+        ) : null}
       </div>
     </div>
   );

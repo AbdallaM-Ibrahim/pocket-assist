@@ -334,6 +334,7 @@ function EditQueuedEntryForm({
         </label>
         <AmountInput
           id={`${idPrefix}-amount`}
+          currency={effectiveCurrency}
           value={amountStr}
           onChange={(e) => setAmountStr(e.target.value)}
         />

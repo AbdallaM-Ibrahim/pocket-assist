@@ -142,6 +142,12 @@ export type WeeklyRecapInsight =
   | { kind: "saved_this_week"; savedMinor: number }
   | { kind: "steady" };
 
+export type WeeklyRecapComparison =
+  | "comparable"
+  | "no_same_days_spend"
+  | "unavailable"
+  | "none";
+
 export interface WeeklyRecapSummary {
   weekKey: string;
   weekStart: string;
@@ -150,6 +156,7 @@ export interface WeeklyRecapSummary {
   previousWeekEnd: string;
   spentThisWeekMinor: number;
   spentPreviousWeekMinor: number;
+  previousWeekComparison: WeeklyRecapComparison;
   spentDeltaMinor: number | null;
   savedThisWeekMinor: number;
   /** Positive = projected finish moved earlier by N days; negative = later; null = no goal/projection. */
@@ -284,11 +291,26 @@ export function computeCategorySpending(params: {
 }): CategorySpendingSummary {
   const untrackedLabel = params.untrackedLabel ?? "Untracked";
   const homeCurrency = params.homeCurrency ?? "EGP";
-  const { current, previous } = buildPeriodWindows({
+  const builtWindows = buildPeriodWindows({
     periods: params.periods,
     todayIso: params.todayIso,
     earliestHistoryDate: params.earliestHistoryDate,
   });
+
+  // E5: When the current period is younger than 7 days, show the last 30 days instead.
+  const currentPeriodAgeDays =
+    diffCalendarDays(builtWindows.current.from, params.todayIso) + 1;
+  const effectiveWindows =
+    !builtWindows.current.isFallback30Days && currentPeriodAgeDays < 7
+      ? buildPeriodWindows({
+          periods: [],
+          todayIso: params.todayIso,
+          earliestHistoryDate: params.earliestHistoryDate,
+        })
+      : builtWindows;
+  const current = effectiveWindows.current;
+  // Withhold previous-window comparisons while the 30-day fallback is active.
+  const previous = current.isFallback30Days ? [] : effectiveWindows.previous;
 
   const UNTRACKED_KEY = "__untracked__";
   const resolveBucket = (tx: InsightsTransactionInput) => {
@@ -953,6 +975,8 @@ export function computeWeeklyRecap(params: {
   untrackedCategoryId: string | null;
   homeCurrency?: string;
   hasActivityThisWeek?: boolean;
+  /** User's sign-in account creation date (local YYYY-MM-DD in user's timezone). */
+  accountCreatedOn?: string | null;
 }): WeeklyRecapSummary {
   const homeCurrency = params.homeCurrency ?? "EGP";
   const bounds = getIsoWeekBounds(params.todayIso);
@@ -961,13 +985,17 @@ export function computeWeeklyRecap(params: {
   // N9: Compare this week so far with the same weekdays of the previous week.
   const previousWeekStart = addCalendarDays(weekStart, -7);
   const previousWeekEnd = addCalendarDays(weekEnd, -7);
+  const previousWeekFullEnd = addCalendarDays(weekStart, -1);
 
   let normalThisBig = BigInt(0);
   let untrackedThisRawBig = BigInt(0);
   let normalPrevBig = BigInt(0);
   let untrackedPrevRawBig = BigInt(0);
+  let normalPrevOtherDaysBig = BigInt(0);
+  let untrackedPrevOtherDaysRawBig = BigInt(0);
   let hasAnyTxThisWeek = false;
-  let incomplete = false;
+  let thisWeekIncomplete = false;
+  let prevWeekSameDaysIncomplete = false;
   const missingPairs = new Set<string>();
 
   const thisWeekByCat = new Map<string, { name: string; amount: bigint }>();
@@ -981,13 +1009,20 @@ export function computeWeeklyRecap(params: {
 
     if (tx.type !== "expense" && tx.type !== "adjustment") continue;
 
-    const inPrevWeek =
+    const inPrevWeekSameDays =
       tx.occurredOn >= previousWeekStart && tx.occurredOn <= previousWeekEnd;
-    if (!inThisWeek && !inPrevWeek) continue;
+    const inPrevWeekOtherDays =
+      tx.occurredOn > previousWeekEnd && tx.occurredOn <= previousWeekFullEnd;
+    if (!inThisWeek && !inPrevWeekSameDays && !inPrevWeekOtherDays) continue;
 
     if (tx.amountHomeMinor === null) {
-      incomplete = true;
-      missingPairs.add(`${tx.currency}->${homeCurrency}`);
+      if (inThisWeek) {
+        thisWeekIncomplete = true;
+        missingPairs.add(`${tx.currency}->${homeCurrency}`);
+      } else if (inPrevWeekSameDays) {
+        prevWeekSameDaysIncomplete = true;
+        missingPairs.add(`${tx.currency}->${homeCurrency}`);
+      }
       continue;
     }
 
@@ -1016,7 +1051,7 @@ export function computeWeeklyRecap(params: {
           });
         }
       }
-    } else if (inPrevWeek) {
+    } else if (inPrevWeekSameDays) {
       if (isUntracked) {
         untrackedPrevRawBig += BigInt(spend);
       } else {
@@ -1028,6 +1063,12 @@ export function computeWeeklyRecap(params: {
           );
         }
       }
+    } else if (inPrevWeekOtherDays) {
+      if (isUntracked) {
+        untrackedPrevOtherDaysRawBig += BigInt(spend);
+      } else {
+        normalPrevOtherDaysBig += BigInt(spend);
+      }
     }
   }
 
@@ -1036,8 +1077,14 @@ export function computeWeeklyRecap(params: {
     untrackedThisRawBig > BigInt(0) ? untrackedThisRawBig : BigInt(0);
   const untrackedPrevBig =
     untrackedPrevRawBig > BigInt(0) ? untrackedPrevRawBig : BigInt(0);
+  const untrackedPrevOtherDaysBig =
+    untrackedPrevOtherDaysRawBig > BigInt(0)
+      ? untrackedPrevOtherDaysRawBig
+      : BigInt(0);
   const spentThisBig = normalThisBig + untrackedThisBig;
   const spentPrevBig = normalPrevBig + untrackedPrevBig;
+  const spentPrevOtherDaysBig =
+    normalPrevOtherDaysBig + untrackedPrevOtherDaysBig;
 
   let savedThisBig = BigInt(0);
   let hasAnyPotThisWeek = false;
@@ -1055,9 +1102,32 @@ export function computeWeeklyRecap(params: {
     spentPrevBig,
     "Previous weekly spend",
   );
-  const spentDeltaMinor = incomplete
-    ? null
-    : spentThisWeekMinor - spentPreviousWeekMinor;
+
+  const incomplete = thisWeekIncomplete || prevWeekSameDaysIncomplete;
+
+  // Compare against last week only when the sign-in account existed by the end of last week;
+  // when a missing exchange rate affects last week's same-days spending, mark comparison unavailable;
+  // when last week had no spend on the same weekdays but had spend on other days, distinguish it.
+  let previousWeekComparison: WeeklyRecapComparison = "comparable";
+  if (
+    params.accountCreatedOn !== undefined &&
+    (params.accountCreatedOn === null ||
+      params.accountCreatedOn > previousWeekFullEnd)
+  ) {
+    previousWeekComparison = "none";
+  } else if (prevWeekSameDaysIncomplete) {
+    previousWeekComparison = "unavailable";
+  } else if (
+    spentPreviousWeekMinor === 0 &&
+    spentPrevOtherDaysBig > BigInt(0)
+  ) {
+    previousWeekComparison = "no_same_days_spend";
+  }
+
+  const spentDeltaMinor =
+    incomplete || previousWeekComparison !== "comparable"
+      ? null
+      : spentThisWeekMinor - spentPreviousWeekMinor;
   const savedThisWeekMinor = toSafeInteger(savedThisBig, "Weekly saved");
 
   // N9: Goal movement uses the true remaining amount at both ends before clamping.
@@ -1134,6 +1204,7 @@ export function computeWeeklyRecap(params: {
         }
 
         if (
+          previousWeekComparison === "comparable" &&
           biggestIncrease &&
           spentThisBig > BigInt(0) &&
           biggestIncrease.delta * BigInt(100) >= spentThisBig * BigInt(10)
@@ -1147,6 +1218,7 @@ export function computeWeeklyRecap(params: {
             ),
           };
         } else if (
+          previousWeekComparison === "comparable" &&
           spentPreviousWeekMinor > 0 &&
           spentThisWeekMinor < spentPreviousWeekMinor
         ) {
@@ -1175,6 +1247,7 @@ export function computeWeeklyRecap(params: {
     previousWeekEnd,
     spentThisWeekMinor,
     spentPreviousWeekMinor,
+    previousWeekComparison,
     spentDeltaMinor,
     savedThisWeekMinor,
     goalMovementDays,

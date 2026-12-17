@@ -86,9 +86,11 @@ export function InsightsSavingsChart({
           </p>
         ) : null}
 
-        {rows.length === 0 ? (
+        {rows.length < 2 ? (
           <p className="text-sm text-muted-foreground">
-            {t("savingsRateEmpty")}
+            {rows.length === 0
+              ? t("savingsRateEmpty")
+              : t("savingsRateNeedTwoPeriods")}
           </p>
         ) : (
           <>

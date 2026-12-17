@@ -3,6 +3,7 @@ import {
   advanceDueDate,
   allocateWalletBalanceAcrossBills,
   buildUpcomingItems,
+  canSkipRecurringItem,
   computeBillReserveNetOfWallet,
   computeFirstDueDateForDay,
   computeSubscriptionBurnTotals,
@@ -301,5 +302,65 @@ describe("recurring domain utilities", () => {
       "certificate_expiry:2026-04-01:false",
     ]);
     expect(items[3]?.amountMinor).toBeNull();
+  });
+
+  it("refuses skipping salary-flagged expected income while allowing other recurring items", () => {
+    expect(canSkipRecurringItem({ kind: "income", startsPeriod: true })).toBe(
+      false,
+    );
+    expect(canSkipRecurringItem({ kind: "income", startsPeriod: false })).toBe(
+      true,
+    );
+    expect(canSkipRecurringItem({ kind: "bill", startsPeriod: false })).toBe(
+      true,
+    );
+    expect(
+      canSkipRecurringItem({ kind: "subscription", startsPeriod: false }),
+    ).toBe(true);
+
+    const upcoming = buildUpcomingItems({
+      todayIso: "2026-04-01",
+      windowDays: 30,
+      recurring: [
+        {
+          id: "sal-1",
+          kind: "income",
+          name: "Salary",
+          nextDueDate: "2026-04-25",
+          expectedAmountMinor: 100000,
+          currency: "EGP",
+          homeAmountMinor: 100000,
+          defaultAccountId: "acc-1",
+          categoryId: null,
+          isVariable: false,
+          startsPeriod: true,
+          active: true,
+        },
+        {
+          id: "inc-2",
+          kind: "income",
+          name: "Freelance",
+          nextDueDate: "2026-04-26",
+          expectedAmountMinor: 50000,
+          currency: "EGP",
+          homeAmountMinor: 50000,
+          defaultAccountId: "acc-1",
+          categoryId: null,
+          isVariable: false,
+          startsPeriod: false,
+          active: true,
+        },
+      ],
+      creditStatements: [],
+      creditPurchases: [],
+      certificates: [],
+    });
+
+    expect(upcoming.find((i) => i.recurringItemId === "sal-1")?.startsPeriod).toBe(
+      true,
+    );
+    expect(upcoming.find((i) => i.recurringItemId === "inc-2")?.startsPeriod).toBe(
+      false,
+    );
   });
 });

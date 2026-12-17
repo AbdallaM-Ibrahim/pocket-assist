@@ -14,9 +14,13 @@ import {
 } from "react";
 import { Amount } from "@/components/amount";
 import { AmountInput } from "@/components/amount-input";
+import { NameLengthCounter } from "@/components/name-length-counter";
 import { PaydayPlanSheet } from "@/components/payday-plan-sheet";
 import { PlanOverviewSections } from "@/components/plan-overview-sections";
-import { RecurringConfirmSheet } from "@/components/recurring-confirm-sheet";
+import {
+  RecurringConfirmSheet,
+  RecurringSkipDialog,
+} from "@/components/recurring-confirm-sheet";
 import { Button } from "@/components/ui/button";
 import {
   Card,
@@ -88,6 +92,9 @@ export function PlanManager({
   const abortRef = useRef<AbortController | null>(null);
 
   const [confirmingItem, setConfirmingItem] = useState<ApiUpcomingItem | null>(
+    null,
+  );
+  const [skippingItem, setSkippingItem] = useState<ApiUpcomingItem | null>(
     null,
   );
   const [paydayPlan, setPaydayPlan] = useState<ApiPaydayPlan | null>(null);
@@ -285,6 +292,10 @@ export function PlanManager({
       setFormError(t("validationName"));
       return;
     }
+    if (trimmedName.length > 100) {
+      setFormError(tCommon("nameTooLong", { max: 100 }));
+      return;
+    }
 
     const amountMinor = parseDecimalToMinorUnits(amountInput, currency);
     if (!amountMinor || amountMinor <= 0) {
@@ -433,30 +444,32 @@ export function PlanManager({
                   return (
                     <li
                       key={item.id}
-                      className="flex items-center justify-between gap-4 px-5 py-3.5"
+                      className="flex flex-col gap-2.5 px-5 py-3.5 sm:flex-row sm:items-center sm:justify-between sm:gap-4"
                     >
-                      <div className="min-w-0 space-y-0.5">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <span className="truncate text-sm font-medium text-foreground">
-                            {item.title}
-                          </span>
-                          {item.overdue ? (
-                            <span className="rounded bg-destructive/15 px-1.5 py-0.5 text-[11px] font-medium text-destructive">
-                              {t("overdueBadge")}
+                      <div className="flex min-w-0 flex-1 items-start justify-between gap-3">
+                        <div className="min-w-0 flex-1 space-y-0.5">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="min-w-0 max-w-full break-words [overflow-wrap:anywhere] text-sm font-medium text-foreground">
+                              {item.title}
                             </span>
-                          ) : null}
+                            {item.overdue ? (
+                              <span className="shrink-0 rounded bg-destructive/15 px-1.5 py-0.5 text-[11px] font-medium text-destructive">
+                                {t("overdueBadge")}
+                              </span>
+                            ) : null}
+                          </div>
+                          <p className="text-xs text-muted-foreground">
+                            {item.date}
+                            {reminderSub ? ` · ${reminderSub}` : ""}
+                          </p>
                         </div>
-                        <p className="text-xs text-muted-foreground">
-                          {item.date}
-                          {reminderSub ? ` · ${reminderSub}` : ""}
-                        </p>
-                      </div>
 
-                      <div className="flex shrink-0 items-center gap-3">
                         {item.amountMinor !== null && item.currency ? (
-                          <div className="text-end">
+                          <div className="shrink-0 text-end">
                             <div className="text-sm font-semibold">
-                              {item.isVariable ? t("variableEstimatePrefix") : ""}
+                              {item.isVariable
+                                ? t("variableEstimatePrefix")
+                                : ""}
                               <Amount
                                 minorUnits={item.amountMinor}
                                 currency={item.currency}
@@ -473,8 +486,10 @@ export function PlanManager({
                             ) : null}
                           </div>
                         ) : null}
+                      </div>
 
-                        {isRecurring ? (
+                      {isRecurring ? (
+                        <div className="flex shrink-0 items-center justify-end gap-1.5">
                           <Button
                             type="button"
                             size="sm"
@@ -496,8 +511,23 @@ export function PlanManager({
                               ? t("receivedButton")
                               : t("paidButton")}
                           </Button>
-                        ) : null}
-                      </div>
+                          {!item.startsPeriod ? (
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="ghost"
+                              aria-label={t("skipActionFor", {
+                                title: item.title,
+                                date: item.date,
+                              })}
+                              onClick={() => setSkippingItem(item)}
+                              className="text-xs text-muted-foreground"
+                            >
+                              {t("skipThisTimeButton")}
+                            </Button>
+                          ) : null}
+                        </div>
+                      ) : null}
                     </li>
                   );
                 })}
@@ -540,7 +570,7 @@ export function PlanManager({
                     <div className="flex items-start justify-between gap-4">
                       <div className="min-w-0 space-y-1">
                         <div className="flex flex-wrap items-center gap-2">
-                          <span className="font-medium text-foreground">
+                          <span className="min-w-0 max-w-full break-words [overflow-wrap:anywhere] font-medium text-foreground">
                             {bill.name}
                           </span>
                           {bill.isVariable ? (
@@ -723,7 +753,7 @@ export function PlanManager({
                       <div className="flex items-start justify-between gap-4">
                         <div className="min-w-0 space-y-1">
                           <div className="flex flex-wrap items-center gap-2">
-                            <span className="font-medium text-foreground">
+                            <span className="min-w-0 max-w-full break-words [overflow-wrap:anywhere] font-medium text-foreground">
                               {sub.name}
                             </span>
                             {!sub.active ? (
@@ -883,7 +913,7 @@ export function PlanManager({
                     <div className="flex items-start justify-between gap-4">
                       <div className="min-w-0 space-y-1">
                         <div className="flex flex-wrap items-center gap-2">
-                          <span className="font-medium text-foreground">
+                          <span className="min-w-0 max-w-full break-words [overflow-wrap:anywhere] font-medium text-foreground">
                             {inc.name}
                           </span>
                           {inc.startsPeriod ? (
@@ -995,11 +1025,19 @@ export function PlanManager({
               id={`${idPrefix}-name`}
               type="text"
               required
-              maxLength={100}
               value={name}
+              aria-invalid={name.trim().length > 100 ? "true" : undefined}
+              aria-describedby={
+                name.trim().length > 100 ? `${idPrefix}-name-err` : undefined
+              }
               onChange={(e) => setName(e.target.value)}
               placeholder={t("namePlaceholder")}
               className="min-h-11 text-base"
+            />
+            <NameLengthCounter
+              value={name}
+              max={100}
+              errorId={`${idPrefix}-name-err`}
             />
           </div>
 
@@ -1013,6 +1051,7 @@ export function PlanManager({
               </label>
               <AmountInput
                 id={`${idPrefix}-amount`}
+                currency={currency}
                 required
                 value={amountInput}
                 onChange={(e) => setAmountInput(e.target.value)}
@@ -1228,6 +1267,12 @@ export function PlanManager({
       />
 
       {/* Payday Plan Sheet (shown right after salary is marked received) */}
+      <RecurringSkipDialog
+        item={skippingItem}
+        onClose={() => setSkippingItem(null)}
+        onCompleted={() => void reload()}
+      />
+
       <PaydayPlanSheet
         plan={paydayPlan}
         homeCurrency={homeCurrency}

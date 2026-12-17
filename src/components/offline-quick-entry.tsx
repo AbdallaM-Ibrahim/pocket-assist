@@ -15,8 +15,10 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { DEFAULT_TIMEZONE, getTodayInTimeZone } from "@/domain/dates";
 import {
+  exceedsMaxAmount,
   formatMoney,
   getCurrencyFractionDigits,
+  MAX_AMOUNT_MINOR,
   parseDecimalToMinorUnits,
 } from "@/domain/money";
 import type { ApiCategory } from "@/lib/api-types";
@@ -67,6 +69,7 @@ export function OfflineQuickEntry() {
   const [dateStr, setDateStr] = useState("");
   const [note, setNote] = useState("");
   const [submitting, setSubmitting] = useState(false);
+  const [amountLimitHit, setAmountLimitHit] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [savedNotice, setSavedNotice] = useState<string | null>(null);
 
@@ -147,20 +150,29 @@ export function OfflineQuickEntry() {
       setError(null);
       setSavedNotice(null);
       setAmountInput((prev) => {
-        if (key === "back") return prev.slice(0, -1);
+        if (key === "back") {
+          setAmountLimitHit(false);
+          return prev.slice(0, -1);
+        }
         if (key === ".") {
           if (maxDecimals === 0 || prev.includes(".")) return prev;
+          setAmountLimitHit(false);
           return prev === "" ? "0." : `${prev}.`;
         }
         const dotIdx = prev.indexOf(".");
         if (dotIdx !== -1 && prev.length - dotIdx - 1 >= maxDecimals) {
           return prev;
         }
-        if (prev.length >= 12) return prev;
-        return prev === "0" ? key : `${prev}${key}`;
+        const next = prev === "0" ? key : `${prev}${key}`;
+        if (exceedsMaxAmount(next, currency)) {
+          setAmountLimitHit(true);
+          return prev;
+        }
+        setAmountLimitHit(false);
+        return next;
       });
     },
-    [maxDecimals],
+    [maxDecimals, currency],
   );
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
@@ -173,9 +185,18 @@ export function OfflineQuickEntry() {
       return;
     }
 
+    if (exceedsMaxAmount(amountInput, currency)) {
+      setAmountLimitHit(true);
+      return;
+    }
+
     const amountMinor = parseDecimalToMinorUnits(amountInput, currency);
     if (!amountMinor || amountMinor <= 0) {
       setError(tQuick("validationAmount"));
+      return;
+    }
+    if (amountMinor > MAX_AMOUNT_MINOR) {
+      setAmountLimitHit(true);
       return;
     }
 
@@ -208,6 +229,7 @@ export function OfflineQuickEntry() {
       const updatedQueue = await listOfflineEntriesForUser(cache.userId);
       setPendingCount(updatedQueue.length);
       setAmountInput("");
+      setAmountLimitHit(false);
       setNote("");
       setSelectedCategoryId("");
       setDateStr(todayNow);
@@ -297,6 +319,11 @@ export function OfflineQuickEntry() {
               <p className="mt-1 text-3xl font-semibold tabular-nums tracking-tight text-foreground">
                 {formatMoney(parsedAmountMinor, currency, locale)}
               </p>
+              {amountLimitHit ? (
+                <p role="alert" className="mt-2 text-xs text-destructive">
+                  {tCommon("amountExceedsLimit")}
+                </p>
+              ) : null}
             </div>
 
             {/* Keypad */}
@@ -370,7 +397,10 @@ export function OfflineQuickEntry() {
                 <select
                   id={accountSelectId}
                   value={accountId}
-                  onChange={(e) => setAccountId(e.target.value)}
+                  onChange={(e) => {
+                    setAccountId(e.target.value);
+                    setAmountLimitHit(false);
+                  }}
                   className="flex min-h-10 w-full rounded-lg border border-input bg-background px-2.5 py-1.5 text-sm text-foreground"
                 >
                   {cache.accounts.map((acc) => (
